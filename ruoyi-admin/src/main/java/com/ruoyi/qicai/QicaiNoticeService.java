@@ -11,12 +11,18 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 @Service
 public class QicaiNoticeService {
     private final JdbcTemplate jdbc;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private QicaiArrivalNoticeService arrival;
     private static final Map<String,String> TITLES=new HashMap<>();
     static {
+        TITLES.put("GROUP_WON","已成团，等待发货");TITLES.put("GROUP_LOST","未成团，已安排原路退款");
+        TITLES.put("GROUP_LATE","付款已超过截止时间，已安排原路退款");TITLES.put("GROUP_PAID","参团付款成功，等待成团");
+        TITLES.put("STOCK_PAID","现场提货已付款");
+        TITLES.put("STOCK_FREE","现场提货已完成，无需付款");
         TITLES.put("CREATED","订单已提交");TITLES.put("PAID","订单支付成功");TITLES.put("CANCELLED","订单已取消");
         TITLES.put("ASSIGNED","配送任务已分配");TITLES.put("PICKED_UP","商品已取货");TITLES.put("IN_DELIVERY","订单正在配送");
-        TITLES.put("DELIVERED","订单已签收");TITLES.put("EXCEPTION","配送出现异常");TITLES.put("RESUMED","配送已恢复");
-        TITLES.put("REASSIGNED","配送任务已转交");TITLES.put("REFUND_REQUESTED","退款申请已提交");
+        TITLES.put("DELIVERED","商品已送达");TITLES.put("EXCEPTION","配送出现异常");TITLES.put("RESUMED","配送已恢复");
+        TITLES.put("WITHDRAWN","配送任务已撤回");TITLES.put("REASSIGNED","配送任务已转交");TITLES.put("REFUND_REQUESTED","退款申请已提交");
         TITLES.put("REFUND_APPROVED","退款审核已通过");TITLES.put("REFUND_REJECTED","退款申请未通过");
         TITLES.put("REFUND_PROCESSING","退款正在处理");TITLES.put("REFUND_SUCCESS","订单退款成功");
         TITLES.put("REFUND_ABNORMAL","退款需要核查");TITLES.put("REFUND_CLOSED","退款已关闭");
@@ -25,9 +31,14 @@ public class QicaiNoticeService {
     public void orderEvent(long orderId,String type) {
         if(!TransactionSynchronizationManager.isActualTransactionActive())throw new IllegalStateException("Order notices require a business transaction");
         if(!TITLES.containsKey(type))throw new IllegalArgumentException("Unknown order event");
-        Map<String,Object> order=jdbc.queryForMap("SELECT o.id,o.order_no,o.customer_id,o.version,d.id AS task_id,d.version AS task_version,d.courier_id FROM qc_order o LEFT JOIN qc_delivery_task d ON d.order_id=o.id WHERE o.id=?",orderId);
+        Map<String,Object> order=jdbc.queryForMap("SELECT o.id,o.order_no,o.customer_id,o.version,d.id AS task_id,d.version AS task_version,d.courier_id FROM qc_order o LEFT JOIN qc_delivery_task d ON d.order_id=o.id AND d.deleted=0 WHERE o.id=?",orderId);
         String key=type+":"+order.get("version")+":"+order.get("task_version");
         String content="订单 "+order.get("order_no")+"："+TITLES.get(type)+"。请进入详情查看最新进度。";
+        if("DELIVERED".equals(type)) {
+            List<Map<String,Object>> points=jdbc.queryForList("SELECT w.name,COALESCE(f.opening_hours,w.opening_hours) AS hours,p.code FROM qc_order_warehouse w JOIN qc_order_pickup_code p ON p.order_id=w.order_id LEFT JOIN qc_forward_warehouse f ON f.id=w.warehouse_id WHERE w.order_id=?",orderId);
+            if(!points.isEmpty()) {Map<String,Object> p=points.get(0);content="您订购的商品已经送达"+p.get("name")+"前置仓，提货码："+p.get("code")+"，请及时领取。营业时间："+(p.get("hours")==null || p.get("hours").toString().trim().isEmpty()?"请联系仓点确认":p.get("hours"));}
+            if(arrival!=null)arrival.enqueue(orderId);
+        }
         write(orderId,order.get("task_id"),key,type,"customer",((Number)order.get("customer_id")).longValue(),content);
         write(orderId,order.get("task_id"),key,type,"admin",0,content);
         if(order.get("courier_id")!=null)write(orderId,order.get("task_id"),key,type,"courier",((Number)order.get("courier_id")).longValue(),content);
@@ -35,6 +46,10 @@ public class QicaiNoticeService {
     public void transferred(long orderId,long oldCourier,long version) {
         if(!TransactionSynchronizationManager.isActualTransactionActive())throw new IllegalStateException("Order notices require a business transaction");
         write(orderId,null,"REASSIGNED:"+version,"REASSIGNED","courier",oldCourier,"原配送任务已转交给其他配送员，无需继续配送。");
+    }
+    public void withdrawn(long orderId,long taskId,Object courier) {
+        orderEvent(orderId,"WITHDRAWN");
+        if(courier!=null) write(orderId,null,"WITHDRAWN:"+taskId,"WITHDRAWN","courier",((Number)courier).longValue(),"配送任务已被管理员撤回，无需前往取货，请查看最新任务列表。");
     }
     private void write(long orderId,Object taskId,String key,String event,String type,long recipient,String content) {
         jdbc.update("INSERT IGNORE INTO qc_order_notice(order_id,task_id,event_key,event_type,recipient_type,recipient_id,title,content) VALUES(?,?,?,?,?,?,?,?)",orderId,taskId,key,event,type,recipient,TITLES.get(event),content);
@@ -69,7 +84,7 @@ public class QicaiNoticeService {
         // The extra row decides exhaustion from the actual page, even if a new
         // event arrives between COUNT and SELECT. Older cursors never shift.
         values.add(pageSize+1);values.add((long)(pageNum-1)*pageSize);
-        List<Map<String,Object>> rows=jdbc.queryForList("SELECT n.id,n.order_id AS orderId,CASE WHEN n.recipient_type='courier' AND NOT EXISTS(SELECT 1 FROM qc_delivery_task d WHERE d.id=n.task_id AND d.courier_id=n.recipient_id) THEN NULL ELSE n.task_id END AS taskId,n.event_type AS eventType,n.title,n.content,n.created_at AS createdAt,r.read_at AS readAt"+from+" ORDER BY n.id DESC LIMIT ? OFFSET ?",values.toArray());
+        List<Map<String,Object>> rows=jdbc.queryForList("SELECT n.id,n.order_id AS orderId,CASE WHEN n.recipient_type='courier' AND NOT EXISTS(SELECT 1 FROM qc_delivery_task d WHERE d.id=n.task_id AND d.deleted=0 AND d.courier_id=n.recipient_id) THEN NULL ELSE n.task_id END AS taskId,n.event_type AS eventType,n.title,n.content,n.created_at AS createdAt,r.read_at AS readAt"+from+" ORDER BY n.id DESC LIMIT ? OFFSET ?",values.toArray());
         boolean more=rows.size()>pageSize;if(more)rows=new ArrayList<>(rows.subList(0,pageSize));
         Map<String,Object> result=new LinkedHashMap<>();result.put("rows",rows);result.put("total",total);result.put("pageNum",pageNum);result.put("pageSize",pageSize);result.put("hasMore",more);return result;
     }

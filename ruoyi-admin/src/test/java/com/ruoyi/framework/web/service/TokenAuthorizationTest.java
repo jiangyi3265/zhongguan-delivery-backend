@@ -142,6 +142,25 @@ class TokenAuthorizationTest
         assertFalse(scope(login, "system:user:list").contains("d.dept_id = 101"));
     }
 
+    @Test void activeConsoleExtendsBothExpirationsWithoutRewritingOnEveryPoll()
+    {
+        ReflectionTestUtils.setField(tokens, "expireTime", 1440);
+        LoginUser login = tokens.getLoginUser(request);
+        long now = System.currentTimeMillis();
+        login.setExpireTime(now + TimeUnit.HOURS.toMillis(23));
+        tokens.verifyToken(login);
+        assertTrue(login.getExpireTime() >= now + TimeUnit.HOURS.toMillis(24));
+        tokens.verifyToken(login);
+        verify(redis, times(1)).setCacheObject(eq(CacheConstants.LOGIN_TOKEN_KEY + SESSION),
+                same(login), eq(1440), eq(TimeUnit.MINUTES));
+        verify(redis, times(1)).expire("login_password_version:" + SESSION, 1440, TimeUnit.MINUTES);
+
+        tokens.delLoginUser(SESSION);
+        // An in-flight request cannot restore the password version removed by logout.
+        tokens.refreshToken(login);
+        assertNull(tokens.getLoginUser(request));
+    }
+
     @Test void staleSlidingRefreshCannotRestoreRevokedAuthorizationOnNextRequest()
     {
         current.setRoles(Collections.emptyList());

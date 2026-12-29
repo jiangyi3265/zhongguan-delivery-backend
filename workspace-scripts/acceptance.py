@@ -255,6 +255,17 @@ class Acceptance:
         import bcrypt
         hashed = bcrypt.hashpw(self.env['QICAI_ADMIN_PASSWORD'].encode(), bcrypt.gensalt()).decode()
         self.sql('database-test-fixtures', f"UPDATE sys_user SET password='{hashed}' WHERE user_id=1; UPDATE sys_config SET config_value='false' WHERE config_key='sys.account.captchaEnabled';", 'qicai_acceptance')
+        self.sql('database-fulfillment-migration', (ROOT/'RuoYi-Vue/sql/qicai_fulfillment_upgrade_20261110.sql').read_text(encoding='utf8'), 'qicai_acceptance')
+        self.sql('database-pickup-code-migration', (ROOT/'RuoYi-Vue/sql/qicai_pickup_code_upgrade_20261110.sql').read_text(encoding='utf8'), 'qicai_acceptance')
+        self.sql('database-dispatch-migration', (ROOT/'RuoYi-Vue/sql/qicai_dispatch_upgrade_20261110.sql').read_text(encoding='utf8'), 'qicai_acceptance')
+        self.sql('database-operations-migration', (ROOT/'RuoYi-Vue/sql/qicai_operations_upgrade_20261121.sql').read_text(encoding='utf8'), 'qicai_acceptance')
+        self.sql('database-member-price-migration', (ROOT/'RuoYi-Vue/sql/qicai_member_price_upgrade_20261121.sql').read_text(encoding='utf8'), 'qicai_acceptance')
+        self.sql('database-food-image-migration', (ROOT/'RuoYi-Vue/sql/qicai_food_image_upgrade_20261126.sql').read_text(encoding='utf8'), 'qicai_acceptance')
+        self.sql('database-product-sort-migration', (ROOT/'RuoYi-Vue/sql/qicai_product_sort_upgrade_20261202.sql').read_text(encoding='utf8'), 'qicai_acceptance')
+        self.sql('database-commission-migration', (ROOT/'RuoYi-Vue/sql/qicai_commission_upgrade_20261215.sql').read_text(encoding='utf8'), 'qicai_acceptance')
+        self.sql('database-admin-groups', (ROOT/'RuoYi-Vue/sql/qicai_admin_groups_upgrade_20261215.sql').read_text(encoding='utf8'), 'qicai_acceptance')
+        self.sql('database-group-buy', (ROOT/'RuoYi-Vue/sql/qicai_group_buy_upgrade_20261217.sql').read_text(encoding='utf8'), 'qicai_acceptance')
+        self.sql('database-in-stock', (ROOT/'RuoYi-Vue/sql/qicai_in_stock_upgrade_20261223.sql').read_text(encoding='utf8'), 'qicai_acceptance')
         p = self.spawn('redis', [executable('redis-server'), '--port', '16399', '--bind', '127.0.0.1', '--save', '', '--appendonly', 'no', '--dir', str(self.runtime)])
         self.wait_port(16399, p)
         self.env.update(QICAI_DB_URL='jdbc:mysql://127.0.0.1:13319/qicai_acceptance?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai',
@@ -275,7 +286,7 @@ class Acceptance:
         (self.out / 'backend-artifact.json').write_text(json.dumps({'source':str(source_jar),'runtime':str(runtime_jar),'sha256':jar_digest}),encoding='utf-8')
         p = self.spawn('backend', [executable('java'), *java_isolation, '-Xms128m', '-Xmx512m', '-jar', str(runtime_jar),
                                  '--server.address=127.0.0.1', '--server.port=15190', '--spring.redis.host=127.0.0.1', '--spring.redis.port=16399',
-                                 '--ruoyi.profile=' + str(self.runtime / 'uploads'), '--logging.level.com.ruoyi=info', '--spring.devtools.restart.enabled=false'])
+                                 '--qicai.delivery-retention.enabled=false', '--ruoyi.profile=' + str(self.runtime / 'uploads'), '--logging.level.com.ruoyi=info', '--spring.devtools.restart.enabled=false'])
         self.wait_port(15190, p)
         for _ in range(60):
             try:

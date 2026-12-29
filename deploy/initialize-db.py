@@ -20,6 +20,17 @@ MIGRATIONS = [
     "qicai_product_unit_upgrade_20261031.sql",
     "qicai_forward_warehouse_upgrade_20261101.sql",
     "qicai_sales_names_upgrade_20261102.sql",
+    "qicai_fulfillment_upgrade_20261110.sql",
+    "qicai_pickup_code_upgrade_20261110.sql",
+    "qicai_dispatch_upgrade_20261110.sql",
+    "qicai_operations_upgrade_20261121.sql",
+    "qicai_member_price_upgrade_20261121.sql",
+    "qicai_food_image_upgrade_20261126.sql",
+    "qicai_product_sort_upgrade_20261202.sql",
+    "qicai_commission_upgrade_20261215.sql",
+    "qicai_admin_groups_upgrade_20261215.sql",
+    "qicai_group_buy_upgrade_20261217.sql",
+    "qicai_in_stock_upgrade_20261223.sql",
 ]
 
 

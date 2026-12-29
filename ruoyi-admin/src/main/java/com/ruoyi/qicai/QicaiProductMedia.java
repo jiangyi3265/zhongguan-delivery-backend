@@ -111,10 +111,15 @@ public class QicaiProductMedia {
         if(!(raw instanceof String)) throw invalid("商品图片地址无效");
         String url=(String)raw;
         if(url.isEmpty()) { jdbc.update("DELETE FROM qc_product_media WHERE product_id=?",productId);return; }
-        if(!url.matches(java.util.regex.Pattern.quote(PREFIX)+"[a-f0-9]{64}\\.jpg")) throw invalid("请使用后台上传的商品图片");
-        String hash=url.substring(PREFIX.length(),PREFIX.length()+64);
-        if(jdbc.queryForObject("SELECT COUNT(*) FROM qc_product_image WHERE image_hash=?",Long.class,hash)!=1) throw invalid("商品图片不存在，请重新上传");
+        String hash = uploadedImageHash(jdbc, url);
         jdbc.update("INSERT INTO qc_product_media(product_id,image_hash) VALUES(?,?) ON DUPLICATE KEY UPDATE image_hash=VALUES(image_hash)",productId,hash);
+    }
+
+    static String uploadedImageHash(JdbcTemplate jdbc, String url) {
+        if(!url.matches(java.util.regex.Pattern.quote(PREFIX)+"[a-f0-9]{64}\\.jpg")) throw new QicaiApiException(HttpStatus.BAD_REQUEST,"请使用后台上传的商品图片");
+        String hash=url.substring(PREFIX.length(),PREFIX.length()+64);
+        if(jdbc.queryForObject("SELECT COUNT(*) FROM qc_product_image WHERE image_hash=?",Long.class,hash)!=1) throw new QicaiApiException(HttpStatus.BAD_REQUEST,"商品图片不存在，请重新上传");
+        return hash;
     }
 
     @SuppressWarnings("unchecked")
@@ -146,7 +151,7 @@ public class QicaiProductMedia {
         if(rows.isEmpty()) return;
         List<Object> ids=new ArrayList<>();for(Map<String,Object> row:rows)ids.add(row.get("id"));
         Map<Long,String> urls=new HashMap<>();
-        for(Map<String,Object> row:jdbc.queryForList("SELECT i.order_id,m.image_hash FROM qc_order_item_media m JOIN qc_order_item i ON i.id=m.order_item_id WHERE i.order_id IN ("+String.join(",",Collections.nCopies(ids.size(),"?"))+")",ids.toArray())) urls.putIfAbsent(((Number)row.get("order_id")).longValue(),PREFIX+row.get("image_hash")+".jpg");
+        for(Map<String,Object> row:jdbc.queryForList("SELECT i.order_id,m.image_hash FROM qc_order_item_media m JOIN qc_order_item i ON i.id=m.order_item_id WHERE i.id=(SELECT MIN(x.id) FROM qc_order_item x WHERE x.order_id=i.order_id) AND i.order_id IN ("+String.join(",",Collections.nCopies(ids.size(),"?"))+")",ids.toArray())) urls.putIfAbsent(((Number)row.get("order_id")).longValue(),PREFIX+row.get("image_hash")+".jpg");
         for(Map<String,Object> row:rows) { String url=urls.get(((Number)row.get("id")).longValue());if(url!=null)row.put("imageUrl",url); }
     }
     private static String hex(byte[] data) { StringBuilder b=new StringBuilder();for(byte v:data)b.append(String.format("%02x",v&255));return b.toString(); }

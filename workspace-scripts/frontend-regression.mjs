@@ -18,7 +18,7 @@ async function page(file, api, extra = {}) {
   const context = vm.createContext({ api: { catalogBrands: async () => [], ...api }, uni: { getStorageSync: noop, setStorageSync: noop, showToast: noop, redirectTo: noop },
     BrandShelf: {}, AppHeader: {}, BuyerTabbar: {}, CourierTabbar: {}, ProductThumb: {}, StatusTag: {},
     getSessionRevision: () => 0, getToken: () => 'synthetic-session', getAudience: () => 'consumer', getAudienceMeta: () => ({}), setAudience: value => value,
-    audiences: { consumer: {} }, productKind: () => 'box', statusText: value => value, ...extra })
+    audiences: { consumer: {}, business: {} }, productKind: () => 'box', statusText: value => value, ...extra })
   vm.runInContext((await script(file)).replace('export default', 'globalThis.component ='), context)
   const component = context.component, instance = component.data()
   for (const [name, method] of Object.entries(component.methods || {})) instance[name] = method.bind(instance)
@@ -42,7 +42,7 @@ await test('F-001 首页状态统计包含第 100 条以后的订单及已取货
   const orders = [...Array.from({ length: 100 }, () => ({ status: 'COMPLETED' })),
     { status: 'IN_DELIVERY' }, { status: 'ASSIGNED' }, { status: 'PICKED_UP' }]
   const { instance } = await page('三端配送小程序/pages/buyer/home.vue', {
-    profile: async () => ({ audience: 'consumer', status: 'ACTIVE' }), products: async () => ({ rows: [], total: 0, pageNum: 1, pageSize: 20 }), coupons: async () => [],
+    profile: async () => ({ audience: 'business', status: 'ACTIVE' }), catalogCategories: async () => [], products: async () => ({ rows: [], total: 0, pageNum: 1, pageSize: 20 }), coupons: async () => [],
     orders: async ({ status, pageSize = 20, pageNum = 1 }) => { const filtered = orders.filter(order => !status || order.status === status); return { total: filtered.length, rows: filtered.slice((pageNum - 1) * pageSize, pageNum * pageSize) } }
   })
   await instance.load()

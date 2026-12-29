@@ -88,6 +88,7 @@ public class CaptchaController
         }
 
         ajax.put("uuid", uuid);
+        ajax.put("expiresIn", Constants.CAPTCHA_EXPIRATION * 60);
         ajax.put("img", Base64.encode(os.toByteArray()));
         return ajax;
     }

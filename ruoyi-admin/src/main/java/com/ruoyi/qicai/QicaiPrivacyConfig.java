@@ -18,7 +18,7 @@ public class QicaiPrivacyConfig implements WebMvcConfigurer {
             @Override public boolean preHandle(HttpServletRequest request,HttpServletResponse response,Object handler) {
                 String method=request.getMethod(),path=request.getRequestURI().substring(request.getContextPath().length());
                 if(!("POST".equals(method)||"PUT".equals(method))) return true;
-                boolean collecting=path.startsWith("/qicai/mobile/auth/") || path.equals("/qicai/mobile/courier/login") || path.equals("/qicai/mobile/profile") || path.equals("/qicai/mobile/orders") || path.equals("/qicai/mobile/upload") || path.matches("/qicai/mobile/orders/[0-9]+/(receipt|location)") || path.matches("/qicai/mobile/courier/tasks/[0-9]+/(status|resume)") || path.equals("/qicai/mobile/payments/wechat/identity");
+                boolean collecting=path.startsWith("/qicai/mobile/auth/") || path.equals("/qicai/mobile/courier/login") || path.equals("/qicai/mobile/profile") || path.equals("/qicai/mobile/orders") || path.equals("/qicai/mobile/orders/in-stock") || path.equals("/qicai/mobile/upload") || path.matches("/qicai/mobile/orders/[0-9]+/(receipt|location|arrival-subscription)") || path.matches("/qicai/mobile/courier/tasks/[0-9]+/(status|resume)") || path.equals("/qicai/mobile/payments/wechat/identity");
                 if(!collecting) return true;
                 boolean anonymous=path.startsWith("/qicai/mobile/auth/") || path.equals("/qicai/mobile/courier/login");
                 QicaiAuthService.Principal principal=anonymous?null:auth.requireAny(request);

@@ -29,6 +29,9 @@ public class QicaiSalesService {
         String name=QicaiAuthService.required(body,"name",30);
         String status=QicaiAuthService.required(body,"status",1);
         if(!Arrays.asList("0","1").contains(status))throw bad("销售员状态无效");
+        String inviteCode=QicaiAuthService.nullable(body,"inviteCode",32);
+        if(inviteCode!=null && !validInviteCode(inviteCode))throw bad("审核码请填写11位手机号或原有32位邀请码");
+        if(inviteCode!=null && jdbc.queryForObject("SELECT COUNT(*) FROM qc_sales_profile WHERE invite_code=? AND user_id<>?",Long.class,inviteCode,id==null?0L:id)>0)throw bad("该审核码已被其他销售员使用");
         String password=QicaiAuthService.nullable(body,"password",20);
         if(password!=null && password.length()<8)throw bad("密码至少8位");
         if(id==null) {
@@ -40,14 +43,14 @@ public class QicaiSalesService {
             jdbc.update("INSERT INTO sys_user(user_name,nick_name,password,status,del_flag,create_by,create_time) VALUES(?,?,?,?,'0','qicai',NOW())",username,name,encoder.encode(password),status);
             id=jdbc.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
             jdbc.update("INSERT INTO sys_user_role(user_id,role_id) VALUES(?,?)",id,role);
-            jdbc.update("INSERT INTO qc_sales_profile(user_id,invite_code) VALUES(?,?)",id,UUID.randomUUID().toString().replace("-",""));
+            jdbc.update("INSERT INTO qc_sales_profile(user_id,invite_code) VALUES(?,?)",id,inviteCode==null?UUID.randomUUID().toString().replace("-",""):inviteCode);
         } else {
             List<Map<String,Object>> rows=jdbc.queryForList("SELECT s.version FROM qc_sales_profile s JOIN sys_user u ON u.user_id=s.user_id WHERE s.user_id=? AND u.del_flag='0' FOR UPDATE",id);
             int version=QicaiAuthService.number(body,"version",-1);
             if(rows.isEmpty() || version<0 || ((Number)rows.get(0).get("version")).intValue()!=version)throw new QicaiApiException(HttpStatus.CONFLICT,"销售员资料已变化，请刷新");
             jdbc.update("UPDATE sys_user SET nick_name=?,status=?,update_time=NOW() WHERE user_id=?",name,status,id);
             if(password!=null)jdbc.update("UPDATE sys_user SET password=? WHERE user_id=?",encoder.encode(password),id);
-            jdbc.update("UPDATE qc_sales_profile SET version=version+1 WHERE user_id=?",id);
+            jdbc.update("UPDATE qc_sales_profile SET invite_code=COALESCE(?,invite_code),version=version+1 WHERE user_id=?",inviteCode,id);
         }
         Map<String,Object> result=null;
         for(Map<String,Object> row:accounts())if(((Number)row.get("id")).longValue()==id)result=row;
@@ -55,11 +58,12 @@ public class QicaiSalesService {
         QicaiBusinessAudit.record(jdbc,"admin",SecurityUtils.getUserId(),SecurityUtils.getUsername(),"SAVE_SALES_ACCOUNT","sales",id,null,safe,null);
         return result;
     }
+    static boolean validInviteCode(String code) { return code.matches("1[3-9][0-9]{9}|[a-f0-9]{32}"); }
     /** Called only inside registration transactions. An omitted code keeps admin review. */
     public void bindRegistration(long customerId,String audience,Map<String,Object> body) {
         String code=QicaiAuthService.nullable(body,"salesInviteCode",32);
         if(code==null)return;
-        if(!"business".equals(audience) || !code.matches("[a-f0-9]{32}"))throw bad("销售员邀请码无效");
+        if(!"business".equals(audience) || !validInviteCode(code))throw bad("销售员邀请码无效");
         List<Long> ids=jdbc.queryForList("SELECT s.user_id"+ACTIVE+" AND s.invite_code=? FOR SHARE",Long.class,code);
         if(ids.size()!=1)throw bad("销售员邀请码无效或已停用，请联系管理员");
         jdbc.update("INSERT INTO qc_customer_sales(customer_id,sales_user_id) VALUES(?,?)",customerId,ids.get(0));
@@ -88,7 +92,19 @@ public class QicaiSalesService {
         args.add(pageSize);args.add((pageNum-1)*pageSize);
         result.put("rows",jdbc.queryForList("SELECT c.id,c.company_name AS companyName,c.contact_name AS contactName,COALESCE(c.contact_phone,c.phone) AS phone,c.tax_id AS taxId,c.address,c.version,c.created_at AS createdAt"+filter+" ORDER BY c.id DESC LIMIT ? OFFSET ?",args.toArray()));
         result.put("inviteCode",jdbc.queryForObject("SELECT invite_code FROM qc_sales_profile WHERE user_id=?",String.class,id));
+        result.put("inviteVersion",jdbc.queryForObject("SELECT version FROM qc_sales_profile WHERE user_id=?",Integer.class,id));
         return result;
+    }
+    @Transactional public void updateOwnCode(Map<String,Object> body) {
+        long id=ownId();
+        String code=QicaiAuthService.required(body,"inviteCode",11);
+        if(!code.matches("1[3-9][0-9]{9}"))throw bad("请填写11位手机号作为审核码");
+        int version=QicaiAuthService.number(body,"version",-1);
+        try {
+            if(jdbc.update("UPDATE qc_sales_profile SET invite_code=?,version=version+1 WHERE user_id=? AND version=?",code,id,version)!=1)
+                throw new QicaiApiException(HttpStatus.CONFLICT,"审核码已变化，请刷新后重试");
+        } catch(org.springframework.dao.DuplicateKeyException ex) { throw bad("该审核码已被其他销售员使用"); }
+        QicaiBusinessAudit.record(jdbc,"sales",id,SecurityUtils.getUsername(),"UPDATE_OWN_INVITE_CODE","sales",id,null,Collections.singletonMap("version",version+1),null);
     }
     @Transactional public void approve(long customerId,Map<String,Object> body) {
         long id=ownId();

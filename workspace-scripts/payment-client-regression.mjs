@@ -13,7 +13,7 @@ function client({platform=true,states=['UNPAID','PAID'],paymentFailure,gateLogin
   const requests=[],toasts=[]
   const source=raw.replace(/^import .*$/gm,'').replace('export async function','async function')
     .replace(/\s*\/\/ #ifdef MP-WEIXIN\s*available = true\s*\/\/ #endif/,platform?'\n available = true':'')
-  const context=vm.createContext({reactive:v=>v,getToken:()=>token,setTimeout:r=>r(),
+  const context=vm.createContext({reactive:v=>v,getToken:()=>token,requirePurchasing:async()=>true,setTimeout:r=>r(),
     api:{paymentStatus:async id=>{requests.push(['query',id]);return {paymentStatus:states[Math.min(index++,states.length-1)]}},
       bindWechatIdentity:async b=>requests.push(['identity',b.code]),
       wechatPrepay:async id=>{requests.push(['prepay',id]);if(gatePrepay)await new Promise(r=>prepayResolve=r);return {timeStamp:'123',nonceStr:'synthetic',package:'prepay_id=synthetic',signType:'RSA',paySign:'synthetic'}}},

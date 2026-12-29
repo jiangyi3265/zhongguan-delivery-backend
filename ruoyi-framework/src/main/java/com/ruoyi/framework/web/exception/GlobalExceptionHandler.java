@@ -29,6 +29,12 @@ public class GlobalExceptionHandler
 {
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
+    @ExceptionHandler(com.ruoyi.common.exception.user.UserException.class)
+    public AjaxResult handleUserException(com.ruoyi.common.exception.user.UserException e)
+    {
+        return AjaxResult.error(601, e.getMessage());
+    }
+
     /**
      * 权限校验异常
      */

@@ -64,6 +64,15 @@ public class SysLoginController
         return ajax;
     }
 
+    /** The existing authentication filter revalidates the user and renews the session. */
+    @GetMapping("/session/keepalive")
+    @org.springframework.security.access.prepost.PreAuthorize("isAuthenticated()")
+    public AjaxResult keepAlive(javax.servlet.http.HttpServletResponse response)
+    {
+        response.setHeader("Cache-Control", "no-store");
+        return AjaxResult.success();
+    }
+
     /**
      * 获取用户信息
      * 

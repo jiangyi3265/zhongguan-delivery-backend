@@ -4,6 +4,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import vm from 'node:vm'
 import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
 const root=path.resolve(import.meta.dirname,'..'),out=path.resolve(process.env.QICAI_EVIDENCE_DIR||'tmp/admin-session')
 const clean=s=>s.replace(/^import .*$/gm,'').replace(/import\.meta\.env/g,'environment').replace(/export default service/,'').replace(/export default useUserStore/,'').replace(/\bexport\s+/g,'')
 const requestSource=clean(await fs.readFile(path.join(root,'RuoYi-Vue3/src/utils/request.js'),'utf8'))
@@ -57,6 +58,132 @@ await test('navigation-catches-route-rejection-and-does-not-logout-new-cookie',a
  const user={token:'A',roles:[],getInfo:()=>new Promise(r=>infoResolve=r),logOut:async t=>{logout.push(t);return true}}
  const ctx=vm.createContext({getToken:()=>token,router:{beforeEach:f=>guard=f,afterEach(){},addRoute(){}},NProgress:{start(){},done(){},configure(){}},isRelogin:{show:false},useUserStore:()=>user,usePermissionStore:()=>({generateRoutes:()=>new Promise((_r,j)=>routeReject=j)}),useSettingsStore:()=>({setTitle(){}}),isHttp:()=>false,isPathMatch:(a,b)=>a===b,ElMessage:{error(){}},location:{reload(){}}})
  vm.runInContext(source,ctx);guard({path:'/qicai/orders',meta:{}},{},x=>next.push(x));infoResolve();await tick();token='B';routeReject(new Error('network'));await tick();assert.equal(next[0],false);assert.equal(logout.length,0)
+})
+await test('order-link-retains-query-and-hash-through-admin-login', async () => {
+  const requireAdmin = createRequire(path.join(root, 'RuoYi-Vue3/package.json'))
+  const { createRouter, createMemoryHistory } = requireAdmin('vue-router')
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: ['/', '/login', '/qicai/orders'].map(path => ({ path, component: {} }))
+  })
+  const user = { token: '', roles: ['admin'], async login() { this.token = 'local-test' } }
+  const guard = clean(await fs.readFile(path.join(root, 'RuoYi-Vue3/src/permission.js'), 'utf8'))
+  vm.runInNewContext(guard, {
+    router, getToken: () => user.token, useUserStore: () => user,
+    isPathMatch: (a,b) => a === b, NProgress: { start() {}, done() {}, configure() {} }
+  })
+  const loginVue = await fs.readFile(path.join(root, 'RuoYi-Vue3/src/views/login.vue'), 'utf8')
+  const formSource = clean(loginVue.match(/<script setup>([\s\S]*?)<\/script>/)[1])
+  async function submitLoginForm() {
+    const noop = () => {}
+    const state = vm.createContext({
+      environment: {}, defaultSettings: {}, useUserStore: () => user, useRouter: () => router,
+      useRoute: () => router.currentRoute.value, ref: value => ({ value }),
+      onMounted: noop, onBeforeUnmount: noop, checkAdminUpdate: noop, Cookies: { get: noop, remove: noop, set: noop },
+      getCodeImg: async () => ({captchaEnabled: false}),
+      getCurrentInstance: () => ({ proxy: { $refs: { loginRef: { validate: submit => submit(true) } } } })
+    })
+    vm.runInContext(formSource, state)
+    await tick()
+    state.handleLogin()
+    await tick()
+  }
+  const original = '/qicai/orders?orderId=67&scope=a%26b&scope=c#detail'
+  await router.push(original)
+  assert.equal(router.currentRoute.value.path, '/login')
+  assert.equal(router.currentRoute.value.query.redirect, original)
+  await submitLoginForm()
+  assert.equal(router.currentRoute.value.fullPath, original)
+  await router.push('/qicai/orders?orderId=66')
+  assert.equal(router.currentRoute.value.query.orderId, '66')
+
+  user.token = ''
+  await router.push({ path: '/login', query: { expired: '1', redirect: original, extra: 'kept' } })
+  await submitLoginForm()
+  assert.equal(router.currentRoute.value.hash, '#detail')
+  assert.deepEqual(router.currentRoute.value.query, { extra: 'kept', orderId: '67', scope: ['a&b','c'] })
+  for (const redirect of ['https://example.invalid', '//example.invalid', '/\\example.invalid']) {
+    user.token = ''
+    await router.push({ path: '/login', query: { redirect } })
+    await submitLoginForm()
+    assert.equal(router.currentRoute.value.fullPath, '/')
+  }
+})
+await test('keepalive-survives-hidden-tab-no-stale-logout-no-retry-after-logout-or-close', async () => {
+  const source=clean(await fs.readFile(path.join(root,'RuoYi-Vue3/src/utils/sessionKeepAlive.js'),'utf8'))
+  const events=new Map()
+  let mounted,unmount,timer,delay,token='A',reject,expired=0,calls=0
+  const target={addEventListener:(key,f)=>events.set(key,f),removeEventListener:(key,f)=>{if(events.get(key)===f)events.delete(key)}}
+  const ctx=vm.createContext({document:{...target,hidden:true},navigator:{onLine:true},
+    window:{...target,setInterval:(f,ms)=>{timer=f;delay=ms;return 1}},
+    clearInterval:()=>{timer=null},onMounted:f=>mounted=f,onBeforeUnmount:f=>unmount=f})
+  vm.runInContext(source,ctx)
+  ctx.useSessionKeepAlive(()=>token,()=>{calls++;return new Promise((_,r)=>reject=r)},()=>expired++)
+  mounted()
+  assert.equal(delay,300000)
+  const first=timer()
+  await timer()
+  assert.equal(calls,1)
+  token='B'
+  reject({response:{status:401}})
+  await first
+  assert.equal(expired,0)
+  ctx.navigator.onLine=false
+  await timer()
+  assert.equal(calls,1)
+  ctx.navigator.onLine=true
+  const reconnect=events.get('online')()
+  reject(new Error('network'))
+  await reconnect
+  assert.equal(expired,0)
+  const revoked=timer()
+  reject({response:{status:401}})
+  await revoked
+  assert.equal(expired,1)
+  token=''
+  await timer()
+  assert.equal(calls,3)
+  unmount()
+  assert.equal(timer,null)
+  assert.equal(events.size,0)
+})
+await test('late-reconnect-and-payment-coalesce-and-do-not-overlap-manual-query', async () => {
+  const source=clean(await fs.readFile(path.join(root,'RuoYi-Vue3/src/utils/liveRefresh.js'),'utf8'))
+  const events=new Map()
+  let mounted,deactivate,activate,onBusy,timer,finish,calls=0
+  const loading={value:true}
+  const target={addEventListener:(key,f)=>events.set(key,f),removeEventListener:key=>events.delete(key)}
+  const ctx=vm.createContext({document:{...target,hidden:false},navigator:{onLine:true},
+    window:{...target,setInterval:f=>{timer=f;return 1}},clearInterval:()=>{timer=null},
+    onMounted:f=>mounted=f,onBeforeUnmount:()=>{},onActivated:f=>activate=f,onDeactivated:f=>deactivate=f,
+    watch:(_,callback)=>{onBusy=callback}})
+  vm.runInContext(source,ctx)
+  const refresh=ctx.useLiveRefresh(()=>{calls++;return new Promise(resolve=>finish=resolve)},15000,loading)
+  mounted()
+  await events.get('online')()
+  await timer()
+  assert.equal(calls,0)
+  loading.value=false
+  onBusy(false)
+  assert.equal(calls,1)
+  await refresh()
+  await refresh()
+  finish()
+  await tick()
+  assert.equal(calls,2)
+  ctx.document.hidden=true
+  await refresh()
+  finish()
+  await tick()
+  assert.equal(calls,2)
+  ctx.document.hidden=false
+  deactivate()
+  assert.equal(events.size,0)
+  activate()
+  assert.equal(calls,3)
+  finish()
+  await tick()
+  deactivate()
 })
 await fs.mkdir(out,{recursive:true});await fs.writeFile(path.join(out,'admin-session-client-results.json'),JSON.stringify({kind:'real JS source; transport/dialog/store doubles',results},null,2))
 for(const r of results)console.log(`${r.passed?'PASS':'FAIL'} ${r.name}${r.passed?'':': '+r.error}`)

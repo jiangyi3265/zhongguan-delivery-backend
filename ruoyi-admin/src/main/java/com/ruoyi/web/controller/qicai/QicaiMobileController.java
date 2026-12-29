@@ -125,15 +125,15 @@ public class QicaiMobileController
     @GetMapping("/catalog/products")
     public AjaxResult catalogProducts(@RequestParam(required = false) String keyword,
             @RequestParam(required = false) String category, @RequestParam(required = false) Integer pageNum,
-            @RequestParam(required = false) Integer pageSize, @RequestParam(required = false) Long brandId)
+            @RequestParam(required = false) Integer pageSize, @RequestParam(required = false) Long brandId,@RequestParam(required=false) Long foodCategoryId)
     {
-        return AjaxResult.success(service.catalogProducts(keyword, category, pageNum, pageSize, brandId));
+        return AjaxResult.success(service.catalogProducts(keyword, category, pageNum, pageSize, brandId,foodCategoryId));
     }
 
     @GetMapping("/catalog/categories")
-    public AjaxResult catalogCategories(@RequestParam(required = false) Long brandId)
+    public AjaxResult catalogCategories(@RequestParam(required = false) Long brandId,@RequestParam(required=false) Long foodCategoryId)
     {
-        return AjaxResult.success(service.catalogCategories(brandId));
+        return AjaxResult.success(service.catalogCategories(brandId,foodCategoryId));
     }
 
     @GetMapping("/catalog/products/{id}")
@@ -150,10 +150,23 @@ public class QicaiMobileController
         return AjaxResult.success(service.mobileProducts(auth.requireCustomer(request), keyword, category, pageNum, pageSize, brandId));
     }
 
+    @GetMapping("/products/cart")
+    public AjaxResult cartProducts(@RequestParam String ids, HttpServletRequest request) {
+        return AjaxResult.success(service.cartProducts(auth.requireCustomer(request), ids));
+    }
+
     @GetMapping("/products/{id}")
     public AjaxResult product(@PathVariable long id, HttpServletRequest request)
     {
         return AjaxResult.success(service.mobileProduct(auth.requireCustomer(request), id));
+    }
+
+    // A separate URL makes older delivery-only deployments fail closed.
+    @PostMapping("/orders/in-stock")
+    public ResponseEntity<AjaxResult> createStockOrder(@RequestBody QicaiOrderRequest body, HttpServletRequest request)
+    {
+        body.put("fulfillmentMode", "IN_STOCK");
+        return createOrder(body, request);
     }
 
     @PostMapping("/orders")

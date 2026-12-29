@@ -39,8 +39,8 @@ public class WechatRefundService
                 if (!reason.equals(existing.get("reason"))) throw error(HttpStatus.CONFLICT,"已有退款申请，请查看当前记录");
                 return detail(id);
             }
-            if (!"PENDING_SHIPMENT".equals(order.get("status")) || !"PAID".equals(order.get("payment_status")))
-                throw error(HttpStatus.CONFLICT,"当前仅支持已付款且未指派配送订单的全额退款");
+            if (!Arrays.asList("PENDING_SHIPMENT","PENDING_PICKUP").contains(order.get("status")) || !"PAID".equals(order.get("payment_status")))
+                throw error(HttpStatus.CONFLICT,"仅可对已付款且未指派配送或待提货的订单全额退款");
             Map<String,Object> payment=paidPayment(id); configuration(payment);
             if (WechatPaymentService.amountFen((java.math.BigDecimal)order.get("payable_amount"))!=((Number)payment.get("amount_fen")).intValue())
                 throw error(HttpStatus.CONFLICT,"订单金额与支付记录不一致，需要核查");
@@ -49,6 +49,27 @@ public class WechatRefundService
             jdbc.update("UPDATE qc_order SET payment_status='REFUND_REVIEW',version=version+1 WHERE id=?",id);
             event(id,"REQUESTED",actor,name,"申请全额退款："+reason); return detail(id);
         });
+    }
+
+    // Internal settlement only. The caller already holds the order lock. No user-supplied
+    // amount or approval, and no provider call until the refund number has been committed.
+    public void queueFailedGroup(long id,boolean late) {
+        if(!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+            throw new IllegalStateException("Missing group settlement transaction");
+        Map<String,Object> order=order(id);
+        if(!"PENDING_GROUP".equals(order.get("status")) || !"PAID".equals(order.get("payment_status"))
+                || jdbc.queryForObject("SELECT COUNT(*) FROM qc_group_order WHERE order_id=? AND state='FAILED'",Integer.class,id)!=1)
+            throw error(HttpStatus.CONFLICT,"订单不符合拼团退款条件");
+        Map<String,Object> payment=paidPayment(id);
+        int amount=WechatPaymentService.amountFen((java.math.BigDecimal)order.get("payable_amount"));
+        if(amount!=((Number)payment.get("amount_fen")).intValue() || amount<=0)
+            throw error(HttpStatus.CONFLICT,"订单金额与支付记录不一致");
+        String reason=late?"超过拼团截止时间付款":"前置仓未满成团份数";
+        jdbc.update("INSERT INTO qc_refund(order_id,out_refund_no,amount_fen,status,reason,requested_by,requested_name,reviewed_by,reviewed_name,reviewed_at,review_note,next_attempt_at)"
+            +" VALUES(?,?,?,'APPROVED',?,0,'系统拼团结算',0,'系统拼团结算',NOW(),'按活动规则全额原路退款',NOW())",
+            id,"RF"+UUID.randomUUID().toString().replace("-",""),amount,reason);
+        jdbc.update("UPDATE qc_order SET status='GROUP_FAILED',payment_status='REFUNDING',version=version+1 WHERE id=?",id);
+        event(id,"APPROVED",0L,"系统拼团结算",reason);
     }
 
     public Map<String,Object> review(long id,long actor,String name,Map<String,Object> body)
@@ -66,7 +87,7 @@ public class WechatRefundService
                 if (Boolean.FALSE.equals(approved) && "REJECTED".equals(refund.get("status"))) return null;
                 throw error(HttpStatus.CONFLICT,"当前退款状态不能修改审核结果");
             }
-            if (!"PENDING_SHIPMENT".equals(order.get("status")) || !"REFUND_REVIEW".equals(order.get("payment_status")))
+            if (!Arrays.asList("PENDING_SHIPMENT","PENDING_PICKUP").contains(order.get("status")) || !"REFUND_REVIEW".equals(order.get("payment_status")))
                 throw error(HttpStatus.CONFLICT,"订单状态已变化，不能审核退款");
             String next=Boolean.TRUE.equals(approved)?"APPROVED":"REJECTED";
             jdbc.update("UPDATE qc_refund SET status=?,reviewed_by=?,reviewed_name=?,review_note=?,reviewed_at=NOW(),next_attempt_at=CASE WHEN ?='APPROVED' THEN NOW() ELSE NULL END WHERE order_id=?",next,actor,name,note,next,id);
@@ -92,7 +113,7 @@ public class WechatRefundService
             Map<String,Object> order=order(id),refund=requiredRefund(id);
             if (!Arrays.asList("PROCESSING","ABNORMAL").contains(text(refund,"status"))) return detail(id);
             Map<String,Object> payment=paidPayment(id);configuration(payment);
-            if (!"PENDING_SHIPMENT".equals(order.get("status")) || !"REFUNDING".equals(order.get("payment_status")))
+            if (!Arrays.asList("PENDING_SHIPMENT","PENDING_PICKUP","GROUP_FAILED").contains(order.get("status")) || !"REFUNDING".equals(order.get("payment_status")))
                 throw error(HttpStatus.CONFLICT,"退款中的订单状态异常，需要核查");
             Refund remote=gateway.queryRefund(text(refund,"out_refund_no"));
             if (remote==null && "ABNORMAL".equals(refund.get("status"))) throw error(HttpStatus.CONFLICT,"异常退款记录未查到，请核查原退款单");

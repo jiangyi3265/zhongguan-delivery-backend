@@ -2,11 +2,14 @@ package com.ruoyi.qicai;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,12 +28,14 @@ public class QicaiService
     private static final DateTimeFormatter NUMBER_TIME = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
     private static final List<String> PRODUCT_STATUS = Arrays.asList("ACTIVE", "INACTIVE");
     private static final List<String> CUSTOMER_STATUS = Arrays.asList("PENDING", "ACTIVE", "REJECTED", "DISABLED");
-    private static final List<String> ORDER_STATUS = Arrays.asList("PENDING_PAYMENT", "PENDING_SHIPMENT", "ASSIGNED", "PICKED_UP", "IN_DELIVERY", "COMPLETED", "CANCELLED");
+    private static final List<String> ORDER_STATUS = Arrays.asList("PENDING_PICKUP", "PENDING_GROUP", "GROUP_FAILED", "PENDING_PAYMENT", "PENDING_SHIPMENT", "ASSIGNED", "PICKED_UP", "IN_DELIVERY", "COMPLETED", "CANCELLED");
     private static final List<String> DELIVERY_STATUS = Arrays.asList("WAITING_ASSIGN", "ASSIGNED", "PICKED_UP", "IN_DELIVERY", "DELIVERED", "EXCEPTION");
     private static final List<String> COUPON_STATUS = Arrays.asList("ACTIVE", "INACTIVE");
     private static final List<String> COURIER_STATUS = Arrays.asList("ACTIVE", "DISABLED");
 
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private QicaiCouponDistribution couponDistribution;
     private final JdbcTemplate jdbc;
     private final QicaiAuthService authService;
     private final BCryptPasswordEncoder passwordEncoder;
@@ -44,6 +49,13 @@ public class QicaiService
         this.payments = payments;
     }
 
+    private QicaiStoreSettings storeSettings;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setStoreSettings(QicaiStoreSettings value) { storeSettings=value; }
+    @org.springframework.beans.factory.annotation.Autowired private QicaiGroupBuy groupBuy;
+    private QicaiPickupCode pickupCodes;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setPickupCodes(QicaiPickupCode value) { pickupCodes=value; }
     private QicaiNoticeService notices;
     private QicaiWarehouseService warehouses;
     @org.springframework.beans.factory.annotation.Autowired
@@ -56,7 +68,15 @@ public class QicaiService
     private QicaiBrandService brands;
     @org.springframework.beans.factory.annotation.Autowired
     public void setBrands(QicaiBrandService value) { brands=value; }
-    private Object adminMedia(Object result) { result=media(result);return brands==null?result:brands.attach(result); }
+    private QicaiFoodCategoryService foods;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setFoods(QicaiFoodCategoryService value) { foods=value; }
+    private Object adminMedia(Map<String,Object> result) {
+        QicaiCommissionService.attachRates(jdbc,result);
+        Object enriched = media(result);
+        if (foods != null) enriched = foods.attach(enriched);
+        return brands == null ? enriched : brands.attach(enriched);
+    }
     private void brandFilter(StringBuilder sql,List<Object> args,Long brandId) {
         if(brandId==null) return;
         if(brandId<=0) throw new QicaiApiException(HttpStatus.BAD_REQUEST,"品牌编号无效");
@@ -66,7 +86,10 @@ public class QicaiService
     @SuppressWarnings("unchecked")
     private void itemMedia(Map<String,Object> result) { if(productMedia!=null) productMedia.attachItems((List<Map<String,Object>>)result.get("items")); }
 
-    /** Public storefront always exposes retail pricing, never an enterprise price. */
+    static final String MEMBER_PRICE_SQL = "COALESCE((SELECT mp.member_price FROM qc_product_member_price mp WHERE mp.product_id=qc_product.id),consumer_price)";
+    private static final String CONSUMER_PRICES_SQL = "consumer_price AS retailPrice," + MEMBER_PRICE_SQL + " AS memberPrice,";
+
+    /** Public storefront exposes consumer prices only, never enterprise pricing. */
     public List<Map<String, Object>> catalogProducts(String keyword, String category)
     {
         return (List<Map<String,Object>>) catalogProducts(keyword, category, null, null);
@@ -77,10 +100,12 @@ public class QicaiService
         return catalogProducts(keyword,category,pageNum,pageSize,null);
     }
 
-    public Object catalogProducts(String keyword, String category, Integer pageNum, Integer pageSize, Long brandId)
+    public Object catalogProducts(String keyword, String category, Integer pageNum, Integer pageSize, Long brandId) { return catalogProducts(keyword,category,pageNum,pageSize,brandId,null); }
+
+    public Object catalogProducts(String keyword, String category, Integer pageNum, Integer pageSize, Long brandId,Long foodCategoryId)
     {
         List<Object> args = new ArrayList<Object>();
-        String select = "SELECT id,sku," + productNameSql(false) + " AS name,subtitle,category,COALESCE((SELECT u.consumer_unit FROM qc_product_unit u WHERE u.product_id=qc_product.id),unit) AS unit,consumer_price AS price,stock,'consumer' AS audience FROM qc_product";
+        String select = "SELECT id,sku," + productNameSql(false) + " AS name,subtitle,category,COALESCE((SELECT u.consumer_unit FROM qc_product_unit u WHERE u.product_id=qc_product.id),unit) AS unit," + CONSUMER_PRICES_SQL + "consumer_price AS price,stock,'consumer' AS audience FROM qc_product";
         // Build the outer predicate independently: projection and brand subqueries both contain WHERE.
         StringBuilder filter = new StringBuilder(" WHERE deleted=0 AND status='ACTIVE'");
         if (keyword != null && !keyword.trim().isEmpty())
@@ -95,23 +120,28 @@ public class QicaiService
             args.add(category.trim());
         }
         brandFilter(filter,args,brandId);
-        return media(boundedPage(select + filter + " ORDER BY id", "SELECT COUNT(*) FROM qc_product" + filter, args, args, pageNum, pageSize));
+        if(foods!=null) foods.filter(filter,args,foodCategoryId);
+        return media(boundedPage(select + filter + " ORDER BY sort_order,id", "SELECT COUNT(*) FROM qc_product" + filter, args, args, pageNum, pageSize));
     }
 
     /** Categories follow the current on-sale catalogue, independent of search and pagination. */
-    public List<String> catalogCategories(Long brandId)
+    public List<String> catalogCategories(Long brandId) {return catalogCategories(brandId,null);}
+    public List<String> catalogCategories(Long brandId,Long foodCategoryId)
     {
         List<Object> args = new ArrayList<Object>();
         StringBuilder sql = new StringBuilder("SELECT DISTINCT category FROM qc_product WHERE deleted=0 AND status='ACTIVE' AND TRIM(category)<>''");
         brandFilter(sql, args, brandId);
+        if(foods!=null) foods.filter(sql,args,foodCategoryId);
         sql.append(" ORDER BY category");
         return jdbc.queryForList(sql.toString(), String.class, args.toArray());
     }
 
     public Map<String, Object> catalogProduct(long id)
     {
+        if(foods!=null)foods.requireVisible(id);
+        if(storeSettings!=null) storeSettings.requirePurchaseEnabled();
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT id,sku," + productNameSql(false) + " AS name,subtitle,category,COALESCE((SELECT u.consumer_unit FROM qc_product_unit u WHERE u.product_id=qc_product.id),unit) AS unit,consumer_price AS price,stock,'consumer' AS audience FROM qc_product WHERE id=? AND deleted=0 AND status='ACTIVE'", id);
+                "SELECT id,sku," + productNameSql(false) + " AS name,subtitle,category,COALESCE((SELECT u.consumer_unit FROM qc_product_unit u WHERE u.product_id=qc_product.id),unit) AS unit," + CONSUMER_PRICES_SQL + "consumer_price AS price,stock,'consumer' AS audience FROM qc_product WHERE id=? AND deleted=0 AND status='ACTIVE'", id);
         if (rows.isEmpty())
         {
             throw new QicaiApiException(HttpStatus.NOT_FOUND, "商品不存在或已下架");
@@ -131,11 +161,30 @@ public class QicaiService
 
     public Object mobileProducts(Principal principal, String keyword, String category, Integer pageNum, Integer pageSize, Long brandId)
     {
+        return customerProducts(principal,keyword,category,pageNum,pageSize,brandId,null);
+    }
+
+    private static final int MAX_CART_LINES = 50;
+
+    public Object cartProducts(Principal principal, String ids) {
+        if (storeSettings != null) storeSettings.requirePurchaseEnabled();
+        String[] values = ids.split(",", -1);
+        if (values.length > MAX_CART_LINES) throw new QicaiApiException(HttpStatus.BAD_REQUEST, "购物车商品过多");
+        List<Long> selected = new ArrayList<>();
+        for (String value : values) {
+            long id = positiveLong(Collections.singletonMap("productId", value), "productId");
+            if (!selected.contains(id)) selected.add(id);
+        }
+        return customerProducts(principal, null, null, 1, MAX_CART_LINES, null, selected);
+    }
+
+    private Object customerProducts(Principal principal, String keyword, String category, Integer pageNum, Integer pageSize, Long brandId, List<Long> ids) {
         requireApprovedCustomer(principal);
         List<Object> args = new ArrayList<Object>();
         args.add(principal.getAudience());
         String select = "SELECT id,sku," + productNameSql("business".equals(principal.getAudience())) + " AS name,subtitle,category," + audienceUnitSql(principal) + " AS unit,stock,"
-                + "CASE WHEN ?='business' THEN business_price ELSE consumer_price END AS price,"
+                + ("consumer".equals(principal.getAudience()) ? CONSUMER_PRICES_SQL : "")
+                + "CASE WHEN ?='business' THEN business_price ELSE " + MEMBER_PRICE_SQL + " END AS price,"
                 + "status,version FROM qc_product";
         StringBuilder filter = new StringBuilder(" WHERE deleted=0 AND status='ACTIVE'");
         if (keyword != null && !keyword.trim().isEmpty())
@@ -149,8 +198,13 @@ public class QicaiService
             filter.append(" AND category=?");
             args.add(category.trim());
         }
+        if (ids != null) {
+            filter.append(" AND id IN (").append(String.join(",", Collections.nCopies(ids.size(), "?"))).append(")");
+            args.addAll(ids);
+        }
         brandFilter(filter,args,brandId);
-        Object result = boundedPage(select + filter + " ORDER BY id", "SELECT COUNT(*) FROM qc_product" + filter,
+        if(foods!=null && "consumer".equals(principal.getAudience()))foods.filter(filter,args,null);
+        Object result = boundedPage(select + filter + " ORDER BY sort_order,id", "SELECT COUNT(*) FROM qc_product" + filter,
                 args, new ArrayList<Object>(args.subList(1,args.size())), pageNum, pageSize);
         List<Map<String,Object>> products = result instanceof List ? (List<Map<String,Object>>) result
                 : (List<Map<String,Object>>) ((Map<?,?>) result).get("rows");
@@ -160,31 +214,109 @@ public class QicaiService
 
     public Map<String, Object> mobileProduct(Principal principal, long id)
     {
+        if(storeSettings!=null) storeSettings.requirePurchaseEnabled();
         requireApprovedCustomer(principal);
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT id,sku," + productNameSql("business".equals(principal.getAudience())) + " AS name,subtitle,category," + audienceUnitSql(principal) + " AS unit,stock,CASE WHEN ?='business' THEN business_price ELSE consumer_price END AS price,status,version FROM qc_product WHERE id=? AND deleted=0 AND status='ACTIVE'",
+                "SELECT id,sku," + productNameSql("business".equals(principal.getAudience())) + " AS name,subtitle,category," + audienceUnitSql(principal) + " AS unit,stock," + ("consumer".equals(principal.getAudience()) ? CONSUMER_PRICES_SQL : "") + "CASE WHEN ?='business' THEN business_price ELSE " + MEMBER_PRICE_SQL + " END AS price,status,version FROM qc_product WHERE id=? AND deleted=0 AND status='ACTIVE'",
                 principal.getAudience(), id);
         if (rows.isEmpty())
         {
             throw new QicaiApiException(HttpStatus.NOT_FOUND, "商品不存在或已下架");
         }
+        if(foods!=null && "consumer".equals(principal.getAudience()))foods.requireVisible(id);
         Map<String, Object> product = rows.get(0);
         product.put("audience", principal.getAudience());
         return (Map<String,Object>)media(product);
     }
 
+    private static final class OrderLine {
+        final long productId;
+        final int quantity;
+        final BigDecimal expected;
+        Map<String, Object> product;
+        BigDecimal unitPrice, amount;
+
+        OrderLine(long id, int quantity, BigDecimal expected) {
+            this.productId = id;
+            this.quantity = quantity;
+            this.expected = expected;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<OrderLine> orderLines(Map<String, Object> body, boolean cart) {
+        if (cart && (body.containsKey("campaignId") || body.containsKey("groupInviteCode")
+                || body.containsKey("productId") || body.containsKey("quantity") || body.containsKey("expectedUnitPrice")))
+            throw new QicaiApiException(HttpStatus.BAD_REQUEST, "购物车不可与单品或拼团订单混合提交");
+        Object input = cart ? body.get("items") : Collections.singletonList(body);
+        if (!(input instanceof List) || ((List<?>)input).isEmpty() || ((List<?>)input).size() > MAX_CART_LINES)
+            throw new QicaiApiException(HttpStatus.BAD_REQUEST, "每单请选择1至50种商品");
+        Map<Long,OrderLine> lines = new LinkedHashMap<>();
+        for (Object value : (List<?>)input) {
+            if (!(value instanceof Map)) throw new QicaiApiException(HttpStatus.BAD_REQUEST, "请核对购物车商品");
+            Map<String,Object> item = (Map<String,Object>)value;
+            if (cart && !Arrays.asList("productId","quantity","expectedUnitPrice").containsAll(item.keySet()))
+                throw new QicaiApiException(HttpStatus.BAD_REQUEST, "购物车商品参数不正确，拼团商品请单独下单");
+            long id = positiveLong(item,"productId");
+            int quantity = QicaiAuthService.number(item,"quantity",0);
+            if (quantity < 1 || quantity > 9999)
+                throw new QicaiApiException(HttpStatus.BAD_REQUEST, "采购数量必须在1至9999之间");
+            if (lines.containsKey(id))
+                throw new QicaiApiException(HttpStatus.BAD_REQUEST, "购物车中存在重复商品，请重新选择");
+            lines.put(id, new OrderLine(id, quantity, cart ? confirmedAmount(item.get("expectedUnitPrice")) : null));
+        }
+        return new ArrayList<>(lines.values());
+    }
+
+    private static QicaiApiException priceChanged() {
+        return new QicaiApiException(HttpStatus.CONFLICT, "商品价格或优惠已变化，请核对最新金额后重新提交");
+    }
+
+    private void quoteLine(Principal principal, Map<String,Object> body, Map<String,Object> warehouse, Long campaign, OrderLine line) {
+        long productId = line.productId;
+        List<Map<String, Object>> products = jdbc.queryForList(
+                "SELECT id,sku," + productNameSql("business".equals(principal.getAudience())) + " AS name," + audienceUnitSql(principal) + " AS unit,stock,business_price,consumer_price,status FROM qc_product WHERE id=? AND deleted=0 FOR UPDATE",
+                productId);
+        if (products.isEmpty() || !"ACTIVE".equals(String.valueOf(products.get(0).get("status"))))
+        {
+            throw new QicaiApiException(HttpStatus.NOT_FOUND, "商品不存在或已下架");
+        }
+        if(foods!=null && "consumer".equals(principal.getAudience()))foods.requireVisible(productId);
+        Map<String, Object> product = products.get(0);
+        BigDecimal unitPrice = money(product.get("business".equals(principal.getAudience()) ? "business_price" : "consumer_price"));
+        if ("consumer".equals(principal.getAudience()))
+        {
+            // All product/price writes first lock qc_product. A current read here
+            // prevents an earlier transaction snapshot from using an obsolete price.
+            List<Map<String,Object>> prices = jdbc.queryForList("SELECT member_price AS price FROM qc_product_member_price WHERE product_id=? FOR SHARE", productId);
+            if (!prices.isEmpty()) unitPrice = money(prices.get(0).get("price"));
+        }
+        if(campaign!=null) {
+            unitPrice=groupBuy.quote(campaign,productId,warehouse,(String)product.get("unit"),unitPrice,body);
+        }
+        if (line.expected != null && line.expected.compareTo(unitPrice) != 0) throw priceChanged();
+        line.product = product;
+        line.unitPrice = unitPrice;
+        line.amount = unitPrice.multiply(BigDecimal.valueOf(line.quantity)).setScale(2, RoundingMode.HALF_UP);
+    }
+
     @Transactional
     public Map<String, Object> createOrder(Principal principal, Map<String, Object> body)
     {
+        // Shared settings lock precedes customer/order locks; closing waits for in-flight creates.
+        boolean purchaseEnabled=storeSettings==null || storeSettings.lockPurchaseEnabled();
         // Serialize idempotency checks per customer, including truly concurrent retries.
         jdbc.queryForList("SELECT id FROM qc_customer WHERE id=? AND deleted=0 FOR UPDATE", principal.getId());
         Map<String, Object> customer = requireApprovedCustomer(principal);
-        long productId = positiveLong(body, "productId");
-        int quantity = QicaiAuthService.number(body, "quantity", 0);
-        if (quantity < 1 || quantity > 9999)
-        {
-            throw new QicaiApiException(HttpStatus.BAD_REQUEST, "采购数量必须在1至9999之间");
-        }
+        String mode = String.valueOf(body.getOrDefault("fulfillmentMode", "DELIVERY"));
+        boolean inStock = "IN_STOCK".equals(mode);
+        if (!inStock && !"DELIVERY".equals(mode))
+            throw new QicaiApiException(HttpStatus.BAD_REQUEST, "请选择有效的提货方式");
+        if (inStock && (!"consumer".equals(principal.getAudience()) || body.containsKey("campaignId")
+                || body.containsKey("groupInviteCode") || body.get("forwardWarehouseId") == null))
+            throw new QicaiApiException(HttpStatus.BAD_REQUEST, "仓内现货仅适用于已选仓的个人普通订单");
+        boolean cart = body.containsKey("items");
+        List<OrderLine> lines = orderLines(body, cart);
         String idempotencyKey = QicaiAuthService.required(body, "idempotencyKey", 64);
         // The customer row above already serializes this customer's submissions.
         // This transaction's first consistent read occurs after that lock is acquired,
@@ -192,15 +324,28 @@ public class QicaiService
         // missing key would instead lock a shared index gap across customers and
         // deadlock with product locking when either transaction inserts its order.
         List<Map<String, Object>> duplicate = jdbc.queryForList(
-                "SELECT id FROM qc_order WHERE customer_id=? AND idempotency_key=? LIMIT 1", principal.getId(), idempotencyKey);
+                "SELECT id,fulfillment_mode FROM qc_order WHERE customer_id=? AND idempotency_key=? LIMIT 1", principal.getId(), idempotencyKey);
         if (!duplicate.isEmpty())
         {
-            return mobileOrder(principal, ((Number) duplicate.get(0).get("id")).longValue());
+            long original=((Number)duplicate.get(0).get("id")).longValue();
+            if (!mode.equals(duplicate.get(0).get("fulfillment_mode")) ||
+                    (inStock && jdbc.queryForList("SELECT order_id FROM qc_order_warehouse WHERE order_id=? AND warehouse_id=?",
+                            original, positiveLong(body,"forwardWarehouseId")).isEmpty()))
+                throw new QicaiApiException(HttpStatus.CONFLICT, "原订单的提货方式或仓点不同，请前往订单页核对");
+            if(body.containsKey("groupInviteCode") && jdbc.queryForList(
+                    "SELECT order_id FROM qc_group_order WHERE order_id=? AND campaign_id=? AND warehouse_id=?",
+                    original,positiveLong(body,"campaignId"),positiveLong(body,"forwardWarehouseId")).isEmpty())
+                throw new QicaiApiException(HttpStatus.CONFLICT,"原订单与邀请仓点不一致，请前往订单页核对");
+            return mobileOrder(principal,original);
         }
 
+        if(!purchaseEnabled) QicaiStoreSettings.purchaseClosed();
+        if(body.containsKey("groupInviteCode")) groupBuy.checkInvite(body);
         String contact = receiptValue(body, "contactName", customer.get("contactName"), 60);
         String phone = receiptValue(body, "contactPhone", customer.get("phone"), 20);
         Map<String,Object> warehouse = warehouses == null ? null : warehouses.select(principal,body);
+        if (inStock && warehouse == null)
+            throw new QicaiApiException(HttpStatus.CONFLICT, "请重新确认现货前置仓");
         Map<String,Object> destination = new LinkedHashMap<>(body);
         if(warehouse!=null) {
             destination.put("deliveryAddress",warehouse.get("address"));
@@ -213,16 +358,15 @@ public class QicaiService
         QicaiAuthService.validatePhone(phone);
         LocationInput location = location(destination, false);
 
-        List<Map<String, Object>> products = jdbc.queryForList(
-                "SELECT id,sku," + productNameSql("business".equals(principal.getAudience())) + " AS name," + audienceUnitSql(principal) + " AS unit,stock,business_price,consumer_price,status FROM qc_product WHERE id=? AND deleted=0 FOR UPDATE",
-                productId);
-        if (products.isEmpty() || !"ACTIVE".equals(String.valueOf(products.get(0).get("status"))))
-        {
-            throw new QicaiApiException(HttpStatus.NOT_FOUND, "商品不存在或已下架");
+        Long campaign = body.get("campaignId")==null ? null : positiveLong(body,"campaignId");
+        // All writers (including cancellation and refund) lock products in ID order.
+        List<OrderLine> lockOrder = new ArrayList<>(lines);
+        lockOrder.sort(java.util.Comparator.comparingLong(line -> line.productId));
+        BigDecimal subtotal = BigDecimal.ZERO.setScale(2);
+        for (OrderLine line : lockOrder) {
+            quoteLine(principal, body, warehouse, campaign, line);
+            subtotal = subtotal.add(line.amount);
         }
-        Map<String, Object> product = products.get(0);
-        BigDecimal unitPrice = money(product.get("business".equals(principal.getAudience()) ? "business_price" : "consumer_price"));
-        BigDecimal subtotal = unitPrice.multiply(BigDecimal.valueOf(quantity)).setScale(2, RoundingMode.HALF_UP);
         if (subtotal.compareTo(new BigDecimal("9999999999.99")) > 0)
             throw new QicaiApiException(HttpStatus.BAD_REQUEST, "订单金额超出上限，请减少数量");
         BigDecimal discount = BigDecimal.ZERO.setScale(2);
@@ -250,33 +394,39 @@ public class QicaiService
         // Client amounts are confirmation guards only. Pricing remains authoritative
         // on the server, under the product/coupon locks held by this transaction.
         BigDecimal payable = subtotal.subtract(discount).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
-        if (body.containsKey("expectedUnitPrice") || body.containsKey("expectedPayableAmount"))
-        {
-            BigDecimal confirmedUnit = confirmedAmount(body.get("expectedUnitPrice"));
-            BigDecimal confirmedTotal = confirmedAmount(body.get("expectedPayableAmount"));
-            if (confirmedUnit.compareTo(unitPrice) != 0 || confirmedTotal.compareTo(payable) != 0)
-                throw new QicaiApiException(HttpStatus.CONFLICT, "商品价格或优惠已变化，请核对最新金额后重新提交");
+        if (cart || body.containsKey("expectedUnitPrice") || body.containsKey("expectedPayableAmount")) {
+            if (!cart && confirmedAmount(body.get("expectedUnitPrice")).compareTo(lines.get(0).unitPrice) != 0)
+                throw priceChanged();
+            if (confirmedAmount(body.get("expectedPayableAmount")).compareTo(payable) != 0) throw priceChanged();
         }
-        int stockChanged = jdbc.update("UPDATE qc_product SET stock=stock-?,version=version+1 WHERE id=? AND stock>=? AND deleted=0 AND status='ACTIVE'",
-                quantity, productId, quantity);
-        if (stockChanged == 0)
-        {
-            throw new QicaiApiException(HttpStatus.CONFLICT, "库存不足，请刷新后重试");
+        for (OrderLine line : lockOrder) {
+            int changed = jdbc.update("UPDATE qc_product SET stock=stock-?,version=version+1 WHERE id=? AND stock>=? AND deleted=0 AND status='ACTIVE'",
+                    line.quantity, line.productId, line.quantity);
+            if (changed != 1) throw new QicaiApiException(HttpStatus.CONFLICT,
+                    (cart ? line.product.get("name") + " " : "") + "库存不足，请刷新后重试");
         }
 
         String remark = QicaiAuthService.nullable(body, "remark", 255);
         String orderNo = "QC" + LocalDateTime.now().format(NUMBER_TIME) + java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         String paymentStatus = "NOT_REQUIRED";
         if (payments.isEnabled()) paymentStatus = WechatPaymentService.amountFen(payable) == 0 ? "NO_PAYMENT_REQUIRED" : "UNPAID";
-        String orderStatus = "UNPAID".equals(paymentStatus) ? "PENDING_PAYMENT" : "PENDING_SHIPMENT";
-        jdbc.update("INSERT INTO qc_order(order_no,customer_id,audience,status,payment_status,subtotal_amount,discount_amount,payable_amount,contact_name,contact_phone,delivery_address,remark,customer_coupon_id,idempotency_key,delivery_latitude,delivery_longitude,delivery_location_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        if (inStock && !payments.isEnabled()) {
+            if (payable.signum() > 0)
+                throw new QicaiApiException(HttpStatus.CONFLICT, "现货收款暂未开通，请联系商家");
+            paymentStatus = "NO_PAYMENT_REQUIRED";
+        }
+        String orderStatus = "UNPAID".equals(paymentStatus) ? "PENDING_PAYMENT" : inStock ? "COMPLETED" : "PENDING_SHIPMENT";
+        jdbc.update("INSERT INTO qc_order(order_no,customer_id,audience,status,payment_status,subtotal_amount,discount_amount,payable_amount,contact_name,contact_phone,delivery_address,remark,customer_coupon_id,idempotency_key,delivery_latitude,delivery_longitude,delivery_location_name,fulfillment_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 orderNo, principal.getId(), principal.getAudience(), orderStatus, paymentStatus, subtotal, discount, payable,
-                contact, phone, address, remark, customerCouponId, idempotencyKey, location.latitude, location.longitude, location.name);
+                contact, phone, address, remark, customerCouponId, idempotencyKey, location.latitude, location.longitude, location.name, mode);
         Long orderId = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
         if(warehouses!=null) warehouses.snapshot(orderId,warehouse);
-        jdbc.update("INSERT INTO qc_order_item(order_id,product_id,sku,product_name,unit,unit_price,quantity,line_amount) VALUES(?,?,?,?,?,?,?,?)",
-                orderId, productId, product.get("sku"), product.get("name"), product.get("unit"), unitPrice, quantity, subtotal);
-        if(productMedia!=null) productMedia.snapshot(orderId,productId);
+        if (campaign != null) groupBuy.reserve(campaign, orderId, warehouse.get("id"), lines.get(0).quantity);
+        for (OrderLine line : lines) {
+            jdbc.update("INSERT INTO qc_order_item(order_id,product_id,sku,product_name,unit,unit_price,quantity,line_amount) VALUES(?,?,?,?,?,?,?,?)",
+                    orderId, line.productId, line.product.get("sku"), line.product.get("name"), line.product.get("unit"), line.unitPrice, line.quantity, line.amount);
+            if (productMedia != null) productMedia.snapshot(orderId, line.productId);
+        }
         if (customerCouponId != null)
         {
             jdbc.update("UPDATE qc_customer_coupon SET status='USED',used_order_id=?,used_at=NOW() WHERE id=? AND status='AVAILABLE'",
@@ -289,7 +439,11 @@ public class QicaiService
             jdbc.update("UPDATE qc_customer SET contact_name=?,contact_phone=?,address=?,version=version+1 WHERE id=? AND auth_method='WECHAT'",
                     contact, phone, warehouse==null ? address : customer.get("address"), principal.getId());
         }
-        if(notices!=null) notices.orderEvent(orderId,"CREATED");
+        if(couponDistribution!=null)couponDistribution.registered(principal.getId());
+        boolean freeCounterSale=inStock && "NO_PAYMENT_REQUIRED".equals(paymentStatus);
+        if(freeCounterSale) QicaiCommissionService.snapshotStock(jdbc,orderId);
+        if(!inStock && pickupCodes!=null) pickupCodes.issue(orderId);
+        if(notices!=null) notices.orderEvent(orderId,freeCounterSale ? "STOCK_FREE" : "CREATED");
         return mobileOrder(principal, orderId.longValue());
     }
 
@@ -344,8 +498,13 @@ public class QicaiService
         args.add(pageSize);
         args.add(((long) pageNum - 1) * pageSize);
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT o.id,o.order_no AS orderNo,o.status,o.payment_status AS paymentStatus,UNIX_TIMESTAMP(DATE_ADD(o.created_at,INTERVAL 30 MINUTE))*1000 AS paymentExpiresAt,o.subtotal_amount AS subtotalAmount,o.discount_amount AS discountAmount,o.payable_amount AS payableAmount,o.contact_name AS contactName,o.contact_phone AS contactPhone,o.delivery_address AS deliveryAddress,o.delivery_latitude AS deliveryLatitude,o.delivery_longitude AS deliveryLongitude,o.delivery_location_name AS deliveryLocationName,'GCJ-02' AS coordinateSystem,o.created_at AS createdAt,i.product_id AS productId,i.product_name AS productName,i.sku,i.unit,i.unit_price AS unitPrice,i.quantity FROM qc_order o JOIN qc_order_item i ON i.order_id=o.id" + filter + " ORDER BY o.id DESC LIMIT ? OFFSET ?",
+                "SELECT o.id,o.order_no AS orderNo,o.audience,o.fulfillment_mode AS fulfillmentMode,o.pickup_verified_at AS pickupVerifiedAt,o.status,o.payment_status AS paymentStatus,UNIX_TIMESTAMP(DATE_ADD(o.created_at,INTERVAL 30 MINUTE))*1000 AS paymentExpiresAt,o.subtotal_amount AS subtotalAmount,o.discount_amount AS discountAmount,o.payable_amount AS payableAmount,o.contact_name AS contactName,o.contact_phone AS contactPhone,o.delivery_address AS deliveryAddress,o.delivery_latitude AS deliveryLatitude,o.delivery_longitude AS deliveryLongitude,o.delivery_location_name AS deliveryLocationName,'GCJ-02' AS coordinateSystem,o.created_at AS createdAt,i.product_id AS productId,i.product_name AS productName,i.sku,i.unit,i.unit_price AS unitPrice,i.quantity,"
+                + "(SELECT COUNT(*) FROM qc_order_item x WHERE x.order_id=o.id) AS itemCount,"
+                + "(SELECT SUM(x.quantity) FROM qc_order_item x WHERE x.order_id=o.id) AS totalQuantity "
+                + "FROM qc_order o JOIN qc_order_item i ON i.id=(SELECT MIN(x.id) FROM qc_order_item x WHERE x.order_id=o.id)" + filter + " ORDER BY o.id DESC LIMIT ? OFFSET ?",
                 args.toArray());
+        if(groupBuy!=null) groupBuy.attach(rows);
+        if(pickupCodes!=null) pickupCodes.attach(rows);
         if(productMedia!=null) productMedia.attachOrderRows(rows);
         return page(rows, total == null ? 0 : total.intValue(), pageNum, pageSize);
     }
@@ -354,7 +513,7 @@ public class QicaiService
     {
         authService.customerProfile(principal.getId());
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT id,order_no AS orderNo,status,payment_status AS paymentStatus,UNIX_TIMESTAMP(DATE_ADD(created_at,INTERVAL 30 MINUTE))*1000 AS paymentExpiresAt,subtotal_amount AS subtotalAmount,discount_amount AS discountAmount,payable_amount AS payableAmount,contact_name AS contactName,contact_phone AS contactPhone,delivery_address AS deliveryAddress,delivery_latitude AS deliveryLatitude,delivery_longitude AS deliveryLongitude,delivery_location_name AS deliveryLocationName,'GCJ-02' AS coordinateSystem,remark,version,created_at AS createdAt,updated_at AS updatedAt FROM qc_order WHERE id=? AND customer_id=? AND deleted=0",
+                "SELECT id,order_no AS orderNo,audience,fulfillment_mode AS fulfillmentMode,pickup_verified_at AS pickupVerifiedAt,status,payment_status AS paymentStatus,UNIX_TIMESTAMP(DATE_ADD(created_at,INTERVAL 30 MINUTE))*1000 AS paymentExpiresAt,subtotal_amount AS subtotalAmount,discount_amount AS discountAmount,payable_amount AS payableAmount,contact_name AS contactName,contact_phone AS contactPhone,delivery_address AS deliveryAddress,delivery_latitude AS deliveryLatitude,delivery_longitude AS deliveryLongitude,delivery_location_name AS deliveryLocationName,'GCJ-02' AS coordinateSystem,remark,version,created_at AS createdAt,updated_at AS updatedAt FROM qc_order WHERE id=? AND customer_id=? AND deleted=0",
                 orderId, principal.getId());
         if (rows.isEmpty())
         {
@@ -362,12 +521,14 @@ public class QicaiService
         }
         Map<String, Object> result = new LinkedHashMap<String, Object>(rows.get(0));
         if(warehouses!=null) warehouses.attach(result,orderId);
+        if(groupBuy!=null) groupBuy.attach(Collections.singletonList(result));
+        if(pickupCodes!=null) pickupCodes.attach(result);
         result.put("items", jdbc.queryForList(
                 "SELECT id,product_id AS productId,sku,product_name AS productName,unit,unit_price AS unitPrice,quantity,line_amount AS lineAmount FROM qc_order_item WHERE order_id=? ORDER BY id",
                 orderId));
         itemMedia(result);
         List<Map<String, Object>> deliveries = jdbc.queryForList(
-                "SELECT d.id,d.task_no AS taskNo,d.status,d.warehouse_name AS warehouseName,d.warehouse_address AS warehouseAddress,d.delivery_window AS deliveryWindow,d.distance_km AS distanceKm,d.pickup_proof_url AS pickupProofUrl,d.delivery_proof_url AS deliveryProofUrl,d.signed_name AS signedName,c.name AS courierName,c.phone AS courierPhone,c.vehicle_no AS vehicleNo FROM qc_delivery_task d LEFT JOIN qc_courier c ON c.id=d.courier_id WHERE d.order_id=?",
+                "SELECT d.id,d.task_no AS taskNo,d.status,d.warehouse_name AS warehouseName,d.warehouse_address AS warehouseAddress,d.delivery_window AS deliveryWindow,d.distance_km AS distanceKm,d.pickup_proof_url AS pickupProofUrl,d.delivery_proof_url AS deliveryProofUrl,d.signed_name AS signedName,c.name AS courierName,c.phone AS courierPhone,c.vehicle_no AS vehicleNo FROM qc_delivery_task d LEFT JOIN qc_courier c ON c.id=d.courier_id WHERE d.order_id=? AND d.deleted=0",
                 orderId);
         if (!deliveries.isEmpty())
         {
@@ -421,7 +582,7 @@ public class QicaiService
         {
             throw new QicaiApiException(HttpStatus.CONFLICT, "当前订单状态不能确认收货");
         }
-        List<Map<String, Object>> deliveries = jdbc.queryForList("SELECT id,status FROM qc_delivery_task WHERE order_id=?", orderId);
+        List<Map<String, Object>> deliveries = jdbc.queryForList("SELECT id,status FROM qc_delivery_task WHERE order_id=? AND deleted=0", orderId);
         if (deliveries.size() != 1 || !"IN_DELIVERY".equals(deliveries.get(0).get("status")))
             throw new QicaiApiException(HttpStatus.CONFLICT, "配送任务尚未恢复正常配送，不能确认收货");
         String signedName = QicaiAuthService.required(body, "signedName", 60);
@@ -475,11 +636,12 @@ public class QicaiService
         return (List<Map<String,Object>>) courierTasks(principal,status,null,null);
     }
 
+    @SuppressWarnings("unchecked")
     public Object courierTasks(Principal principal, String status, Integer pageNum, Integer pageSize)
     {
         List<Object> args = new ArrayList<Object>();
         args.add(principal.getId());
-        String filter = " WHERE d.courier_id=?";
+        String filter = " WHERE d.deleted=0 AND d.courier_id=?";
         if (status != null && !status.trim().isEmpty())
         {
             validateEnum(status, DELIVERY_STATUS, "配送状态");
@@ -488,10 +650,33 @@ public class QicaiService
         }
         Object result = boundedPage(deliverySelect() + filter + " ORDER BY d.id DESC",
                 "SELECT COUNT(*) FROM qc_delivery_task d" + filter, args, args, pageNum, pageSize);
+        List<Map<String,Object>> tasks = (List<Map<String,Object>>) (result instanceof Map
+                ? ((Map<?,?>) result).get("rows") : result);
+        attachTaskProducts(tasks);
         if (result instanceof Map)
             ((Map<String,Object>) result).put("summary", jdbc.queryForMap(
-                    "SELECT COUNT(*) AS total,COALESCE(SUM(status='ASSIGNED'),0) AS assigned,COALESCE(SUM(status='PICKED_UP'),0) AS pickedUp,COALESCE(SUM(status='IN_DELIVERY'),0) AS inDelivery,COALESCE(SUM(status='EXCEPTION'),0) AS exception,COALESCE(SUM(status='DELIVERED'),0) AS delivered FROM qc_delivery_task WHERE courier_id=?", principal.getId()));
+                    "SELECT COUNT(*) AS total,COALESCE(SUM(status='ASSIGNED'),0) AS assigned,COALESCE(SUM(status='PICKED_UP'),0) AS pickedUp,COALESCE(SUM(status='IN_DELIVERY'),0) AS inDelivery,COALESCE(SUM(status='EXCEPTION'),0) AS exception,COALESCE(SUM(status='DELIVERED'),0) AS delivered FROM qc_delivery_task WHERE deleted=0 AND courier_id=?", principal.getId()));
         return result;
+    }
+
+    // Batch just the visible orders. Keep prices and internal product data out of the list.
+    private void attachTaskProducts(List<Map<String,Object>> tasks)
+    {
+        if (tasks.isEmpty()) return;
+        Map<Long,List<Map<String,Object>>> byOrder = new LinkedHashMap<>();
+        for (Map<String,Object> task : tasks)
+        {
+            List<Map<String,Object>> items = new ArrayList<>();
+            byOrder.put(((Number) task.get("orderId")).longValue(), items);
+            task.put("items", items);
+        }
+        String placeholders = String.join(",", Collections.nCopies(byOrder.size(), "?"));
+        for (Map<String,Object> item : jdbc.queryForList(
+                "SELECT order_id,product_name AS productName,sku,quantity,unit FROM qc_order_item "
+              + "WHERE order_id IN (" + placeholders + ") ORDER BY order_id,id", byOrder.keySet().toArray()))
+        {
+            byOrder.get(((Number) item.remove("order_id")).longValue()).add(item);
+        }
     }
 
     public Map<String, Object> courierTask(Principal principal, long taskId)
@@ -515,7 +700,9 @@ public class QicaiService
         return task;
     }
 
-    @Transactional
+    // The first lookup resolves the order ID before the order/task locks. If a
+    // buyer confirms while we wait, the replay response must see that commit.
+    @Transactional(isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public Map<String, Object> updateCourierTask(Principal principal, long taskId, Map<String, Object> body)
     {
         String requested = QicaiAuthService.required(body, "status", 24).toUpperCase();
@@ -529,10 +716,10 @@ public class QicaiService
             throw new QicaiApiException(HttpStatus.BAD_REQUEST, "当前配送操作不能修改其他阶段的凭证或签收信息");
         }
         // Match receipt/assignment lock order (order, then task), avoiding deadlocks.
-        Map<String, Object> assigned = first(jdbc.queryForList("SELECT order_id FROM qc_delivery_task WHERE id=? AND courier_id=?", taskId, principal.getId()), "配送任务不存在");
+        Map<String, Object> assigned = first(jdbc.queryForList("SELECT order_id FROM qc_delivery_task WHERE deleted=0 AND id=? AND courier_id=?", taskId, principal.getId()), "配送任务不存在");
         Map<String, Object> lockedOrder = first(jdbc.queryForList("SELECT id,status FROM qc_order WHERE id=? AND deleted=0 FOR UPDATE", assigned.get("order_id")), "订单不存在");
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT id,order_id,status,version FROM qc_delivery_task WHERE id=? AND courier_id=? FOR UPDATE",
+                "SELECT id,order_id,status,version FROM qc_delivery_task WHERE deleted=0 AND id=? AND courier_id=? FOR UPDATE",
                 taskId, principal.getId());
         if (rows.isEmpty())
         {
@@ -590,9 +777,9 @@ public class QicaiService
             throw new QicaiApiException(HttpStatus.BAD_REQUEST, "恢复阶段由服务器确认，不能自行指定");
         int version = QicaiAuthService.number(body, "version", -1);
         if (version < 0) throw new QicaiApiException(HttpStatus.BAD_REQUEST, "请刷新任务后重试");
-        Map<String, Object> assigned = first(jdbc.queryForList("SELECT order_id FROM qc_delivery_task WHERE id=? AND courier_id=?", taskId, principal.getId()), "配送任务不存在");
+        Map<String, Object> assigned = first(jdbc.queryForList("SELECT order_id FROM qc_delivery_task WHERE deleted=0 AND id=? AND courier_id=?", taskId, principal.getId()), "配送任务不存在");
         Map<String, Object> order = first(jdbc.queryForList("SELECT status FROM qc_order WHERE id=? AND deleted=0 FOR UPDATE", assigned.get("order_id")), "订单不存在");
-        Map<String, Object> task = first(jdbc.queryForList("SELECT status,exception_from,version FROM qc_delivery_task WHERE id=? AND courier_id=? FOR UPDATE", taskId, principal.getId()), "配送任务不存在");
+        Map<String, Object> task = first(jdbc.queryForList("SELECT status,exception_from,version FROM qc_delivery_task WHERE deleted=0 AND id=? AND courier_id=? FOR UPDATE", taskId, principal.getId()), "配送任务不存在");
         String prior = String.valueOf(task.get("exception_from"));
         if (!"EXCEPTION".equals(task.get("status")) || ((Number) task.get("version")).intValue() != version
                 || !Arrays.asList("ASSIGNED", "PICKED_UP", "IN_DELIVERY").contains(prior) || !prior.equals(order.get("status")))
@@ -618,19 +805,54 @@ public class QicaiService
         return courierAvailability(principal);
     }
 
-    public Map<String, Object> dashboard()
+    private static String validSale(String alias) {
+        return alias + ".deleted=0 AND " + alias + ".status NOT IN ('CANCELLED','PENDING_GROUP','GROUP_FAILED') "
+            + "AND " + alias + ".payment_status IN ('PAID','NOT_REQUIRED','NO_PAYMENT_REQUIRED')";
+    }
+
+    // The history is independent of dashboard filters. A first order stays a first order.
+    private static final String PRIOR_PURCHASE = "EXISTS(SELECT 1 FROM qc_order prior_order "
+            + "WHERE prior_order.customer_id=o.customer_id AND prior_order.id<o.id AND "
+            + validSale("prior_order") + ") AS returningCustomer,";
+    private static final String REPEAT_CUSTOMER = "EXISTS(SELECT 1 FROM qc_order previous_order "
+            + "WHERE previous_order.customer_id=qc_customer.id AND " + validSale("previous_order")
+            + " LIMIT 1 OFFSET 1) AS returningCustomer,";
+
+    private static final String COMPLETED_SALE = "o.deleted=0 AND o.status='COMPLETED' "
+            + "AND o.payment_status IN ('PAID','NOT_REQUIRED','NO_PAYMENT_REQUIRED') "
+            + "AND (o.fulfillment_mode<>'IN_STOCK' OR " + QicaiCommissionService.STOCK_SETTLED + ")";
+
+    public Map<String, Object> dashboard(LocalDate start, LocalDate end)
     {
+        List<Object> range = new ArrayList<>();
+        String revenueSql = "SELECT COALESCE(SUM(o.payable_amount),0) FROM qc_order o "
+                + "LEFT JOIN qc_payment p ON p.order_id=o.id WHERE " + COMPLETED_SALE;
+        if (start != null || end != null) {
+            if (start == null || end == null || end.isBefore(start) || start.getYear()<1971 || end.getYear()>9998) {
+                throw new QicaiApiException(HttpStatus.BAD_REQUEST,"请选择有效的营业额起止日期");
+            }
+            ZoneId zone = ZoneId.of("Asia/Shanghai");
+            range.add(start.atStartOfDay(zone).toEpochSecond());
+            range.add(end.plusDays(1).atStartOfDay(zone).toEpochSecond());
+            // One timestamp per order, including archived deliveries. Pre-retention orders use their final update.
+            String soldAt = "CASE WHEN o.fulfillment_mode='IN_STOCK' THEN " + QicaiCommissionService.STOCK_COMPLETED_AT
+                    + " ELSE COALESCE((SELECT t.delivered_at FROM qc_delivery_task d "
+                    + "JOIN qc_delivery_retention t ON t.delivery_id=d.id WHERE d.order_id=o.id AND d.status='DELIVERED' "
+                    + "ORDER BY d.deleted ASC,t.delivered_at DESC,d.id DESC LIMIT 1),o.updated_at) END";
+            revenueSql += " AND " + soldAt + ">=FROM_UNIXTIME(?) AND " + soldAt + "<FROM_UNIXTIME(?)";
+        }
         Map<String, Object> result = new LinkedHashMap<String, Object>();
         result.put("customers", scalar("SELECT COUNT(*) FROM qc_customer WHERE deleted=0"));
         result.put("pendingEnterprises", scalar("SELECT COUNT(*) FROM qc_customer WHERE audience='business' AND status='PENDING' AND deleted=0"));
         result.put("products", scalar("SELECT COUNT(*) FROM qc_product WHERE deleted=0"));
         result.put("orders", scalar("SELECT COUNT(*) FROM qc_order WHERE deleted=0"));
         result.put("pendingOrders", scalar("SELECT COUNT(*) FROM qc_order WHERE status='PENDING_SHIPMENT' AND deleted=0"));
-        result.put("activeDeliveries", scalar("SELECT COUNT(*) FROM qc_delivery_task WHERE status IN ('ASSIGNED','PICKED_UP','IN_DELIVERY')"));
-        BigDecimal revenue = jdbc.queryForObject("SELECT COALESCE(SUM(payable_amount),0) FROM qc_order WHERE status<>'CANCELLED' AND deleted=0", BigDecimal.class);
+        result.put("activeDeliveries", scalar("SELECT COUNT(*) FROM qc_delivery_task WHERE deleted=0 AND status IN ('ASSIGNED','PICKED_UP','IN_DELIVERY')"));
+        BigDecimal revenue = jdbc.queryForObject(revenueSql, BigDecimal.class, range.toArray());
         result.put("revenue", revenue == null ? BigDecimal.ZERO : revenue);
+        result.put("consumerWarehouses", orderWarehouses());
         result.put("recentOrders", jdbc.queryForList(
-                "SELECT o.id,o.order_no AS orderNo,o.status,o.payable_amount AS payableAmount,o.created_at AS createdAt,c.contact_name AS customerName,c.audience FROM qc_order o JOIN qc_customer c ON c.id=o.customer_id WHERE o.deleted=0 ORDER BY o.id DESC LIMIT 8"));
+                "SELECT " + PRIOR_PURCHASE + "o.id,o.order_no AS orderNo,o.status,o.payable_amount AS payableAmount,o.created_at AS createdAt,c.contact_name AS customerName,c.audience FROM qc_order o JOIN qc_customer c ON c.id=o.customer_id WHERE o.deleted=0 ORDER BY o.id DESC LIMIT 8"));
         result.put("statusSummary", jdbc.queryForList(
                 "SELECT status,COUNT(*) AS count FROM qc_order WHERE deleted=0 GROUP BY status ORDER BY status"));
         return result;
@@ -641,7 +863,7 @@ public class QicaiService
         pageNum = safePage(pageNum);
         pageSize = safeSize(pageSize);
         List<Object> args = new ArrayList<Object>();
-        String filter = " WHERE deleted=0";
+        String filter = " WHERE deleted=0 AND ((TRIM(COALESCE(contact_name,''))<>'' AND TRIM(COALESCE(contact_phone,phone,''))<>'') OR EXISTS(SELECT 1 FROM qc_order ro WHERE ro.customer_id=qc_customer.id AND ro.deleted=0))";
         if (keyword != null && !keyword.trim().isEmpty())
         {
             filter += " AND (COALESCE(contact_phone,phone) LIKE ? OR contact_name LIKE ? OR company_name LIKE ? OR tax_id LIKE ?)";
@@ -663,7 +885,7 @@ public class QicaiService
             filter += " AND status=?";
             args.add(status);
         }
-        return pagedQuery("SELECT id,audience,COALESCE(contact_phone,phone) AS phone,auth_method AS authMethod,company_name AS companyName,contact_name AS contactName,tax_id AS taxId,address,status,version,(SELECT cs.sales_user_id FROM qc_customer_sales cs WHERE cs.customer_id=qc_customer.id) AS salesUserId,(SELECT u.nick_name FROM qc_customer_sales cs JOIN sys_user u ON u.user_id=cs.sales_user_id WHERE cs.customer_id=qc_customer.id) AS salesName,created_at AS createdAt,updated_at AS updatedAt FROM qc_customer" + filter + " ORDER BY id DESC",
+        return pagedQuery("SELECT " + REPEAT_CUSTOMER + "id,audience,COALESCE(NULLIF(contact_phone,''),phone,(SELECT ro.contact_phone FROM qc_order ro WHERE ro.customer_id=qc_customer.id AND ro.deleted=0 ORDER BY ro.id DESC LIMIT 1)) AS phone,auth_method AS authMethod,company_name AS companyName,COALESCE(NULLIF(contact_name,''),(SELECT ro.contact_name FROM qc_order ro WHERE ro.customer_id=qc_customer.id AND ro.deleted=0 ORDER BY ro.id DESC LIMIT 1)) AS contactName,tax_id AS taxId,address,status,version,(SELECT GROUP_CONCAT(DISTINCT ow.name ORDER BY ow.name SEPARATOR '、') FROM qc_order ro JOIN qc_order_warehouse ow ON ow.order_id=ro.id WHERE ro.customer_id=qc_customer.id AND ro.audience='consumer' AND ro.deleted=0 AND ro.status<>'CANCELLED') AS warehouseNames,(SELECT cs.sales_user_id FROM qc_customer_sales cs WHERE cs.customer_id=qc_customer.id) AS salesUserId,(SELECT u.nick_name FROM qc_customer_sales cs JOIN sys_user u ON u.user_id=cs.sales_user_id WHERE cs.customer_id=qc_customer.id) AS salesName,created_at AS createdAt,updated_at AS updatedAt FROM qc_customer" + filter + " ORDER BY id DESC",
                 "SELECT COUNT(*) FROM qc_customer" + filter, args, pageNum, pageSize);
     }
 
@@ -692,11 +914,13 @@ public class QicaiService
         return authService.customerProfile(id);
     }
 
-    public Map<String, Object> adminProducts(String keyword, String status, int pageNum, int pageSize)
+    private String adminProductSelect()
     {
-        pageNum = safePage(pageNum);
-        pageSize = safeSize(pageSize);
-        List<Object> args = new ArrayList<Object>();
+        return "SELECT id,sku,name," + productNameSql(true) + " AS businessName," + productNameSql(false) + " AS consumerName,subtitle,category,unit,COALESCE((SELECT u.business_unit FROM qc_product_unit u WHERE u.product_id=qc_product.id),unit) AS businessUnit,COALESCE((SELECT u.consumer_unit FROM qc_product_unit u WHERE u.product_id=qc_product.id),unit) AS consumerUnit,stock,business_price AS businessPrice,consumer_price AS consumerPrice," + MEMBER_PRICE_SQL + " AS memberPrice,sort_order AS sortOrder,status,version,created_at AS createdAt,updated_at AS updatedAt FROM qc_product";
+    }
+
+    private String adminProductFilter(String keyword, String status, List<Object> args)
+    {
         String filter = " WHERE deleted=0";
         if (keyword != null && !keyword.trim().isEmpty())
         {
@@ -711,7 +935,42 @@ public class QicaiService
             filter += " AND status=?";
             args.add(status);
         }
-        return (Map<String,Object>)adminMedia(pagedQuery("SELECT id,sku,name," + productNameSql(true) + " AS businessName," + productNameSql(false) + " AS consumerName,subtitle,category,unit,COALESCE((SELECT u.business_unit FROM qc_product_unit u WHERE u.product_id=qc_product.id),unit) AS businessUnit,COALESCE((SELECT u.consumer_unit FROM qc_product_unit u WHERE u.product_id=qc_product.id),unit) AS consumerUnit,stock,business_price AS businessPrice,consumer_price AS consumerPrice,status,version,created_at AS createdAt,updated_at AS updatedAt FROM qc_product" + filter + " ORDER BY id DESC",
+        return filter;
+    }
+
+    public List<Map<String,Object>> adminProductGroups(String keyword, String status)
+    {
+        List<Object> args = new ArrayList<>();
+        String filter = adminProductFilter(keyword,status,args);
+        // Match the default category used by attach() for products created before food categories.
+        List<Map<String,Object>> totals = jdbc.queryForList("SELECT COALESCE(pf.category_id,1) AS categoryId,"
+                + "COUNT(*) AS total,SUM(qc_product.status='ACTIVE') AS active FROM qc_product "
+                + "LEFT JOIN qc_product_food_category pf ON pf.product_id=qc_product.id"
+                + filter + " GROUP BY COALESCE(pf.category_id,1)",args.toArray());
+        Map<Long,Map<String,Object>> counts = new HashMap<>();
+        for (Map<String,Object> row : totals) counts.put(((Number)row.get("categoryId")).longValue(),row);
+        List<Map<String,Object>> groups = foods.list(true);
+        for (Map<String,Object> group : groups) {
+            Map<String,Object> row = counts.get(((Number)group.get("id")).longValue());
+            group.put("total",row == null ? 0 : row.get("total"));
+            group.put("active",row == null ? 0 : row.get("active"));
+        }
+        if (!args.isEmpty()) groups.removeIf(group -> ((Number)group.get("total")).longValue()==0);
+        return groups;
+    }
+
+    public Map<String, Object> adminProducts(String keyword, String status, int pageNum, int pageSize, Long foodCategoryId)
+    {
+        pageNum = safePage(pageNum);
+        pageSize = safeSize(pageSize);
+        List<Object> args = new ArrayList<>();
+        String filter = adminProductFilter(keyword,status,args);
+        if (foodCategoryId != null) {
+            if (foodCategoryId <= 0) throw new QicaiApiException(HttpStatus.BAD_REQUEST,"食品大类编号无效");
+            filter += " AND " + QicaiFoodCategoryService.CATEGORY + "=?";
+            args.add(foodCategoryId);
+        }
+        return (Map<String,Object>)adminMedia(pagedQuery(adminProductSelect() + filter + " ORDER BY id DESC",
                 "SELECT COUNT(*) FROM qc_product" + filter, args, pageNum, pageSize));
     }
 
@@ -719,14 +978,17 @@ public class QicaiService
     public Map<String, Object> createProduct(Map<String, Object> body)
     {
         ProductInput value = productInput(body);
-        jdbc.update("INSERT INTO qc_product(sku,name,subtitle,category,unit,stock,business_price,consumer_price,status) VALUES(?,?,?,?,?,?,?,?,?)",
+        jdbc.update("INSERT INTO qc_product(sku,name,subtitle,category,unit,stock,business_price,consumer_price,status,sort_order) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 value.sku, value.name, value.subtitle, value.category, value.unit, value.stock,
-                value.businessPrice, value.consumerPrice, value.status);
+                value.businessPrice, value.consumerPrice, value.status, value.sortOrder == null ? 9999 : value.sortOrder);
         Long id = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
+        saveMemberPrice(id, body, value.consumerPrice);
         saveProductUnits(id.longValue(),body);
         saveProductNames(id.longValue(),body);
+        QicaiCommissionService.setRates(jdbc, id, body);
         if(productMedia!=null) productMedia.save(id.longValue(),body);
         if(brands!=null) brands.assign(id.longValue(),body);
+        if(foods!=null) foods.assign(id.longValue(),body);
         QicaiBusinessAudit.admin(jdbc,"CREATE_PRODUCT","product",id.longValue(),null);
         return adminProduct(id.longValue());
     }
@@ -742,17 +1004,20 @@ public class QicaiService
         }
         Map<String,Object> before = QicaiBusinessAudit.snapshot(jdbc,"product",id);
         QicaiInventory.requireRecoveryCapacity(jdbc,id,value.stock);
-        int changed = jdbc.update("UPDATE qc_product SET sku=?,name=?,subtitle=?,category=?,unit=?,stock=?,business_price=?,consumer_price=?,status=?,version=version+1 WHERE id=? AND version=? AND deleted=0",
+        int changed = jdbc.update("UPDATE qc_product SET sku=?,name=?,subtitle=?,category=?,unit=?,stock=?,business_price=?,consumer_price=?,status=?,sort_order=COALESCE(?,sort_order),version=version+1 WHERE id=? AND version=? AND deleted=0",
                 value.sku, value.name, value.subtitle, value.category, value.unit, value.stock,
-                value.businessPrice, value.consumerPrice, value.status, id, version);
+                value.businessPrice, value.consumerPrice, value.status, value.sortOrder, id, version);
         if (changed == 0)
         {
             throw new QicaiApiException(HttpStatus.CONFLICT, "商品已被修改或不存在，请刷新后重试");
         }
+        saveMemberPrice(id, body, value.consumerPrice);
         saveProductUnits(id,body);
         saveProductNames(id,body);
+        QicaiCommissionService.setRates(jdbc, id, body);
         if(productMedia!=null) productMedia.save(id,body);
         if(brands!=null) brands.assign(id,body);
+        if(foods!=null) foods.assign(id,body);
         QicaiBusinessAudit.admin(jdbc,"UPDATE_PRODUCT","product",id,before);
         return adminProduct(id);
     }
@@ -772,11 +1037,20 @@ public class QicaiService
     public Map<String, Object> adminOrders(String keyword, String status, int pageNum, int pageSize) {
         return adminOrders(keyword,status,pageNum,pageSize,null,null);
     }
+    @SuppressWarnings("unchecked")
     public Map<String, Object> adminOrders(String keyword, String status, int pageNum, int pageSize,String audience,Long forwardWarehouseId)
     {
         pageNum = safePage(pageNum);
         pageSize = safeSize(pageSize);
         List<Object> args = new ArrayList<Object>();
+        String filter = orderFilter(keyword,status,audience,forwardWarehouseId,args);
+        Map<String,Object> result = pagedQuery("SELECT " + PRIOR_PURCHASE + "o.id,o.order_no AS orderNo,o.customer_id AS customerId,o.audience,o.fulfillment_mode AS fulfillmentMode,o.pickup_verified_at AS pickupVerifiedAt,o.status,o.payment_status AS paymentStatus,UNIX_TIMESTAMP(DATE_ADD(o.created_at,INTERVAL 30 MINUTE))*1000 AS paymentExpiresAt,o.subtotal_amount AS subtotalAmount,o.discount_amount AS discountAmount,o.payable_amount AS payableAmount,o.contact_name AS contactName,o.contact_phone AS contactPhone,o.delivery_address AS deliveryAddress,o.delivery_latitude AS deliveryLatitude,o.delivery_longitude AS deliveryLongitude,o.delivery_location_name AS deliveryLocationName,'GCJ-02' AS coordinateSystem,o.remark,o.version,o.created_at AS createdAt,c.company_name AS companyName FROM qc_order o JOIN qc_customer c ON c.id=o.customer_id" + filter + " ORDER BY o.id DESC",
+                "SELECT COUNT(*) FROM qc_order o" + filter, args, pageNum, pageSize);
+        if(groupBuy!=null) groupBuy.attach((List<Map<String,Object>>)result.get("rows"));
+        return pickupCodes==null ? result : pickupCodes.attachPage(result);
+    }
+
+    static String orderFilter(String keyword,String status,String audience,Long forwardWarehouseId,List<Object> args) {
         String filter = " WHERE o.deleted=0";
         if(audience!=null && !audience.isEmpty()) {
             if(!Arrays.asList("business","consumer").contains(audience))throw new QicaiApiException(HttpStatus.BAD_REQUEST,"客户类型无效");
@@ -789,9 +1063,9 @@ public class QicaiService
         }
         if (keyword != null && !keyword.trim().isEmpty())
         {
-            filter += " AND (o.order_no LIKE ? OR o.contact_name LIKE ? OR o.contact_phone LIKE ?)";
+            filter += " AND (o.order_no LIKE ? OR o.contact_name LIKE ? OR o.contact_phone LIKE ? OR EXISTS (SELECT 1 FROM qc_order_pickup_code pc WHERE pc.order_id=o.id AND o.fulfillment_mode='DELIVERY' AND pc.code=?))";
             String like = "%" + keyword.trim() + "%";
-            Collections.addAll(args, like, like, like);
+            Collections.addAll(args, like, like, like, keyword.trim());
         }
         if (status != null && !status.trim().isEmpty())
         {
@@ -799,21 +1073,20 @@ public class QicaiService
             filter += " AND o.status=?";
             args.add(status);
         }
-        return pagedQuery("SELECT o.id,o.order_no AS orderNo,o.customer_id AS customerId,o.audience,o.status,o.payment_status AS paymentStatus,UNIX_TIMESTAMP(DATE_ADD(o.created_at,INTERVAL 30 MINUTE))*1000 AS paymentExpiresAt,o.subtotal_amount AS subtotalAmount,o.discount_amount AS discountAmount,o.payable_amount AS payableAmount,o.contact_name AS contactName,o.contact_phone AS contactPhone,o.delivery_address AS deliveryAddress,o.delivery_latitude AS deliveryLatitude,o.delivery_longitude AS deliveryLongitude,o.delivery_location_name AS deliveryLocationName,'GCJ-02' AS coordinateSystem,o.remark,o.version,o.created_at AS createdAt,c.company_name AS companyName FROM qc_order o JOIN qc_customer c ON c.id=o.customer_id" + filter + " ORDER BY o.id DESC",
-                "SELECT COUNT(*) FROM qc_order o" + filter, args, pageNum, pageSize);
+        return filter;
     }
 
     public List<Map<String,Object>> orderWarehouses() {
-        String count="COUNT(o.id) AS total,SUM(o.status='PENDING_PAYMENT') AS pendingPayment,SUM(o.status='PENDING_SHIPMENT') AS pendingShipment,SUM(o.status IN('ASSIGNED','PICKED_UP','IN_DELIVERY')) AS delivering,SUM(o.status='COMPLETED') AS completed";
-        List<Map<String,Object>> rows=jdbc.queryForList("SELECT w.id,w.name,w.address,w.status,"+count+" FROM qc_forward_warehouse w LEFT JOIN qc_order_warehouse ow ON ow.warehouse_id=w.id LEFT JOIN qc_order o ON o.id=ow.order_id AND o.audience='consumer' AND o.deleted=0 GROUP BY w.id,w.name,w.address,w.status,w.sort_order ORDER BY w.sort_order,w.id");
-        Map<String,Object> unassigned=jdbc.queryForMap("SELECT "+count+" FROM qc_order o WHERE o.audience='consumer' AND o.deleted=0 AND NOT EXISTS(SELECT 1 FROM qc_order_warehouse ow WHERE ow.order_id=o.id)");
+        String count="COUNT(o.id) AS total,SUM(o.status='PENDING_PAYMENT') AS pendingPayment,SUM(o.status='PENDING_GROUP') AS pendingGroup,SUM(o.status='PENDING_SHIPMENT') AS pendingShipment,SUM(o.status='PENDING_PICKUP') AS pendingPickup,SUM(o.status IN('ASSIGNED','PICKED_UP','IN_DELIVERY')) AS delivering,SUM(o.status='COMPLETED') AS completed,COALESCE(SUM(CASE WHEN " + COMPLETED_SALE + " THEN o.payable_amount ELSE 0 END),0) AS salesAmount";
+        List<Map<String,Object>> rows=jdbc.queryForList("SELECT w.id,w.name,w.district,w.address,w.status,"+count+" FROM qc_forward_warehouse w LEFT JOIN qc_order_warehouse ow ON ow.warehouse_id=w.id LEFT JOIN qc_order o ON o.id=ow.order_id AND o.audience='consumer' AND o.deleted=0 LEFT JOIN qc_payment p ON p.order_id=o.id GROUP BY w.id,w.name,w.district,w.address,w.status,w.sort_order ORDER BY w.sort_order,w.id");
+        Map<String,Object> unassigned=jdbc.queryForMap("SELECT "+count+" FROM qc_order o LEFT JOIN qc_payment p ON p.order_id=o.id WHERE o.audience='consumer' AND o.deleted=0 AND NOT EXISTS(SELECT 1 FROM qc_order_warehouse ow WHERE ow.order_id=o.id)");
         unassigned.put("id",0L);unassigned.put("name","未关联前置仓");unassigned.put("address","历史订单及未选择仓点的订单");unassigned.put("status","LEGACY");rows.add(unassigned);return rows;
     }
 
     public Map<String, Object> adminOrder(long id)
     {
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT o.id,o.order_no AS orderNo,o.customer_id AS customerId,o.audience,o.status,o.payment_status AS paymentStatus,UNIX_TIMESTAMP(DATE_ADD(o.created_at,INTERVAL 30 MINUTE))*1000 AS paymentExpiresAt,o.subtotal_amount AS subtotalAmount,o.discount_amount AS discountAmount,o.payable_amount AS payableAmount,o.contact_name AS contactName,o.contact_phone AS contactPhone,o.delivery_address AS deliveryAddress,o.delivery_latitude AS deliveryLatitude,o.delivery_longitude AS deliveryLongitude,o.delivery_location_name AS deliveryLocationName,'GCJ-02' AS coordinateSystem,o.remark,o.version,o.created_at AS createdAt,c.company_name AS companyName FROM qc_order o JOIN qc_customer c ON c.id=o.customer_id WHERE o.id=? AND o.deleted=0",
+                "SELECT o.id,o.order_no AS orderNo,o.customer_id AS customerId,o.audience,o.fulfillment_mode AS fulfillmentMode,o.pickup_verified_at AS pickupVerifiedAt,o.status,o.payment_status AS paymentStatus,UNIX_TIMESTAMP(DATE_ADD(o.created_at,INTERVAL 30 MINUTE))*1000 AS paymentExpiresAt,o.subtotal_amount AS subtotalAmount,o.discount_amount AS discountAmount,o.payable_amount AS payableAmount,o.contact_name AS contactName,o.contact_phone AS contactPhone,o.delivery_address AS deliveryAddress,o.delivery_latitude AS deliveryLatitude,o.delivery_longitude AS deliveryLongitude,o.delivery_location_name AS deliveryLocationName,'GCJ-02' AS coordinateSystem,o.remark,o.version,o.created_at AS createdAt,c.company_name AS companyName FROM qc_order o JOIN qc_customer c ON c.id=o.customer_id WHERE o.id=? AND o.deleted=0",
                 id);
         if (rows.isEmpty())
         {
@@ -821,11 +1094,13 @@ public class QicaiService
         }
         Map<String, Object> result = new LinkedHashMap<String, Object>(rows.get(0));
         if(warehouses!=null) warehouses.attach(result,id);
+        if(groupBuy!=null) groupBuy.attach(Collections.singletonList(result));
+        if(pickupCodes!=null && !"IN_STOCK".equals(result.get("fulfillmentMode"))) pickupCodes.attach(result);
         result.put("items", jdbc.queryForList(
                 "SELECT id,product_id AS productId,sku,product_name AS productName,unit,unit_price AS unitPrice,quantity,line_amount AS lineAmount FROM qc_order_item WHERE order_id=?",
                 id));
         itemMedia(result);
-        result.put("delivery", jdbc.queryForList(deliverySelect() + " WHERE d.order_id=?", id));
+        result.put("delivery", jdbc.queryForList(deliverySelect() + " WHERE d.order_id=? AND d.deleted=0", id));
         return result;
     }
 
@@ -842,15 +1117,29 @@ public class QicaiService
         {
             return adminOrder(id);
         }
-        if (!"PENDING_SHIPMENT".equals(status) && !"PENDING_PAYMENT".equals(status))
+        if (!Arrays.asList("PENDING_SHIPMENT","PENDING_PAYMENT","PENDING_PICKUP").contains(status))
         {
-            throw new QicaiApiException(HttpStatus.CONFLICT, "只有待支付或待发货订单可以取消");
+            throw new QicaiApiException(HttpStatus.CONFLICT, "只有待支付、待发货或待提货订单可以取消");
         }
         Map<String,Object> before=QicaiBusinessAudit.snapshot(jdbc,"order",id);
         payments.closeBeforeCancel(id, String.valueOf(rows.get(0).get("payment_status")));
         payments.releaseCancelledOrder(id);
         QicaiBusinessAudit.admin(jdbc,"CANCEL_ORDER","order",id,before);
         return adminOrder(id);
+    }
+
+    @Transactional
+    public void deleteOrder(long id, int version) {
+        Map<String,Object> order=first(jdbc.queryForList("SELECT status,payment_status,version FROM qc_order WHERE id=? AND deleted=0 FOR UPDATE",id),"订单不存在");
+        if(version<0 || ((Number)order.get("version")).intValue()!=version)
+            throw new QicaiApiException(HttpStatus.CONFLICT,"订单已变化，请刷新后重试");
+        if(!"CANCELLED".equals(order.get("status")))
+            throw new QicaiApiException(HttpStatus.CONFLICT,"请先取消错误订单；已支付订单须完成退款后删除");
+        if(!Arrays.asList("CLOSED","REFUNDED","NOT_REQUIRED","NO_PAYMENT_REQUIRED").contains(String.valueOf(order.get("payment_status"))))
+            throw new QicaiApiException(HttpStatus.CONFLICT,"支付或退款尚未完成，不能删除订单");
+        Map<String,Object> before=QicaiBusinessAudit.snapshot(jdbc,"order",id);
+        jdbc.update("UPDATE qc_order SET deleted=1,version=version+1 WHERE id=?",id);
+        QicaiBusinessAudit.admin(jdbc,"DELETE_ORDER","order",id,before);
     }
 
     public List<Map<String, Object>> adminCouriers()
@@ -949,7 +1238,7 @@ public class QicaiService
     {
         // A current locking read must observe assignments committed while waiting
         // for the courier lock, even under MySQL REPEATABLE READ.
-        List<Map<String, Object>> tasks = jdbc.queryForList("SELECT id FROM qc_delivery_task WHERE courier_id=? AND status<>'DELIVERED' LIMIT 1 FOR UPDATE", courierId);
+        List<Map<String, Object>> tasks = jdbc.queryForList("SELECT id FROM qc_delivery_task WHERE deleted=0 AND courier_id=? AND status<>'DELIVERED' LIMIT 1 FOR UPDATE", courierId);
         if (!tasks.isEmpty())
             throw new QicaiApiException(HttpStatus.CONFLICT, "配送员仍有未完成任务，请先完成或重新指派");
     }
@@ -964,17 +1253,40 @@ public class QicaiService
         pageNum = safePage(pageNum);
         pageSize = safeSize(pageSize);
         List<Object> args = new ArrayList<Object>();
-        String filter = "";
+        String filter = " WHERE d.deleted=0";
         if (status != null && !status.trim().isEmpty())
         {
             validateEnum(status, DELIVERY_STATUS, "配送状态");
-            filter = " WHERE d.status=?";
+            filter += " AND d.status=?";
             args.add(status);
         }
         Map<String, Object> page = pagedQuery(deliverySelect() + filter + " ORDER BY d.id DESC",
                 "SELECT COUNT(*) FROM qc_delivery_task d" + filter, args, pageNum, pageSize);
         for (Object row : (List<?>) page.get("rows")) addProofs((Map<String, Object>) row);
         return page;
+    }
+
+    @Transactional
+    public void deleteDelivery(long id,int version) {
+        Map<String,Object> reference=first(jdbc.queryForList("SELECT order_id FROM qc_delivery_task WHERE id=? AND deleted=0",id),"配送任务不存在或已删除");
+        long orderId=((Number)reference.get("order_id")).longValue();
+        Map<String,Object> order=first(jdbc.queryForList("SELECT status FROM qc_order WHERE id=? AND deleted=0 FOR UPDATE",orderId),"订单不存在");
+        Map<String,Object> task=first(jdbc.queryForList("SELECT status,exception_from,version,courier_id FROM qc_delivery_task WHERE id=? AND deleted=0 FOR UPDATE",id),"配送任务不存在或已删除");
+        if(version<0 || version!=((Number)task.get("version")).intValue())
+            throw new QicaiApiException(HttpStatus.CONFLICT,"配送任务已变化，请刷新后重试");
+        String status=String.valueOf(task.get("status"));
+        boolean unpicked=Arrays.asList("WAITING_ASSIGN","ASSIGNED").contains(status) || "EXCEPTION".equals(status) && "ASSIGNED".equals(task.get("exception_from"));
+        if(!unpicked && !"DELIVERED".equals(status))
+            throw new QicaiApiException(HttpStatus.CONFLICT,"已取货或配送中的任务不能删除，请先完成配送");
+        if(unpicked && !Arrays.asList("PENDING_SHIPMENT","ASSIGNED","EXCEPTION").contains(String.valueOf(order.get("status"))))
+            throw new QicaiApiException(HttpStatus.CONFLICT,"订单状态已变化，请刷新后重试");
+        Map<String,Object> before=QicaiBusinessAudit.snapshot(jdbc,"delivery",id);
+        jdbc.update("UPDATE qc_delivery_task SET deleted=1,version=version+1 WHERE id=?",id);
+        if(unpicked) {
+            jdbc.update("UPDATE qc_order SET status='PENDING_SHIPMENT',version=version+1 WHERE id=?",orderId);
+            if(notices!=null) notices.withdrawn(orderId,id,task.get("courier_id"));
+        }
+        QicaiBusinessAudit.admin(jdbc,unpicked?"WITHDRAW_DELIVERY":"DELETE_DELIVERY","delivery",id,before);
     }
 
     @Transactional
@@ -988,12 +1300,14 @@ public class QicaiService
         BigDecimal distance = decimal(body, "distanceKm", false);
         if (distance.compareTo(new BigDecimal("999999.99")) > 0)
             throw new QicaiApiException(HttpStatus.BAD_REQUEST, "预计里程超出上限");
+        if(body.get("destinationWarehouseId")!=null)
+            jdbc.queryForList("SELECT version FROM qc_schema_version WHERE version='forward-warehouse-20261101' LOCK IN SHARE MODE");
         Map<String, Object> courier = lockCourier(courierId);
         if (!"ACTIVE".equals(courier.get("status")) || ((Number) courier.get("available")).intValue() != 1)
         {
             throw new QicaiApiException(HttpStatus.NOT_FOUND, "配送员不存在或已停用");
         }
-        List<Map<String, Object>> orders = jdbc.queryForList("SELECT status,payment_status FROM qc_order WHERE id=? AND deleted=0 FOR UPDATE", orderId);
+        List<Map<String, Object>> orders = jdbc.queryForList("SELECT status,payment_status,audience,version,fulfillment_mode FROM qc_order WHERE id=? AND deleted=0 FOR UPDATE", orderId);
         if (orders.isEmpty())
         {
             throw new QicaiApiException(HttpStatus.NOT_FOUND, "订单不存在");
@@ -1001,11 +1315,21 @@ public class QicaiService
         String orderStatus = String.valueOf(orders.get(0).get("status"));
         if (!Arrays.asList("PAID", "NOT_REQUIRED", "NO_PAYMENT_REQUIRED").contains(String.valueOf(orders.get(0).get("payment_status"))))
             throw new QicaiApiException(HttpStatus.CONFLICT, "订单尚未支付或已关闭，不能指派配送");
+        if ("IN_STOCK".equals(orders.get(0).get("fulfillment_mode")))
+            throw new QicaiApiException(HttpStatus.CONFLICT, "仓内现货付款后自动完成，无需配送");
         if (!"PENDING_SHIPMENT".equals(orderStatus) && !"ASSIGNED".equals(orderStatus))
         {
             throw new QicaiApiException(HttpStatus.CONFLICT, "当前订单状态不能分配配送任务");
         }
-        List<Map<String, Object>> existing = jdbc.queryForList("SELECT id,status FROM qc_delivery_task WHERE order_id=?", orderId);
+        if(body.get("destinationWarehouseId")!=null) {
+            if(!"consumer".equals(orders.get(0).get("audience")))
+                throw new QicaiApiException(HttpStatus.BAD_REQUEST,"企业订单按客户收货地址配送");
+            if(QicaiAuthService.number(body,"orderVersion",-1)!=((Number)orders.get(0).get("version")).intValue())
+                throw new QicaiApiException(HttpStatus.CONFLICT,"订单已变化，请重新打开指派窗口");
+            if(groupBuy!=null)groupBuy.validateDestination(orderId,body.get("destinationWarehouseId"));
+            warehouses.dispatchDestination(orderId,body);
+        }
+        List<Map<String, Object>> existing = jdbc.queryForList("SELECT id,status FROM qc_delivery_task WHERE order_id=? AND deleted=0", orderId);
         Map<String,Object> before=existing.isEmpty()?null:QicaiBusinessAudit.snapshot(jdbc,"delivery",((Number)existing.get(0).get("id")).longValue());
         if (!existing.isEmpty() && "EXCEPTION".equals(existing.get(0).get("status")))
             throw new QicaiApiException(HttpStatus.CONFLICT, "异常任务须由原配送员恢复后才能重新指派");
@@ -1026,6 +1350,7 @@ public class QicaiService
             addDeliveryEvent(taskId, "ASSIGNED", "运营人员重新分配配送员");
         }
         jdbc.update("UPDATE qc_delivery_task SET warehouse_name=?,warehouse_address=? WHERE id=?", warehouseName, warehouseAddress, taskId);
+        jdbc.update("INSERT INTO qc_pickup_address(address_key,name,address) VALUES(?,?,?) ON DUPLICATE KEY UPDATE last_used_at=NOW()", QicaiAuthService.sha256(warehouseName+"\n"+warehouseAddress), warehouseName, warehouseAddress);
         jdbc.update("UPDATE qc_order SET status='ASSIGNED',version=version+1 WHERE id=?", orderId);
         if(notices!=null && before!=null && before.get("courierId")!=null && ((Number)before.get("courierId")).longValue()!=courierId) {
             Long taskVersion=jdbc.queryForObject("SELECT version FROM qc_delivery_task WHERE id=?",Long.class,taskId);
@@ -1033,6 +1358,10 @@ public class QicaiService
         }
         QicaiBusinessAudit.admin(jdbc,"ASSIGN_DELIVERY","delivery",taskId,before);
         return first(jdbc.queryForList(deliverySelect() + " WHERE d.id=?", taskId), "配送任务不存在");
+    }
+
+    public List<Map<String,Object>> pickupAddresses() {
+        return jdbc.queryForList("SELECT id,name,address FROM qc_pickup_address ORDER BY last_used_at DESC,id DESC LIMIT 100");
     }
 
     public Map<String, Object> adminCoupons(String status, int pageNum, int pageSize)
@@ -1047,7 +1376,7 @@ public class QicaiService
             filter += " AND status=?";
             args.add(status);
         }
-        return pagedQuery("SELECT id,name,audience,threshold_amount AS thresholdAmount,discount_amount AS discountAmount,valid_from AS validFrom,valid_to AS validTo,status,version,created_at AS createdAt FROM qc_coupon" + filter + " ORDER BY id DESC",
+        return pagedQuery("SELECT id,name,audience,threshold_amount AS thresholdAmount,discount_amount AS discountAmount,valid_from AS validFrom,valid_to AS validTo,status,version,COALESCE((SELECT r.enabled FROM qc_coupon_registration_rule r WHERE r.coupon_id=qc_coupon.id),0) AS registrationGrant,created_at AS createdAt FROM qc_coupon" + filter + " ORDER BY id DESC",
                 "SELECT COUNT(*) FROM qc_coupon" + filter, args, pageNum, pageSize);
     }
 
@@ -1111,6 +1440,7 @@ public class QicaiService
             throw new QicaiApiException(HttpStatus.CONFLICT, "该客户已拥有此优惠券");
         }
         Long grantId=jdbc.queryForObject("SELECT id FROM qc_customer_coupon WHERE customer_id=? AND coupon_id=?",Long.class,customerId,couponId);
+        if(couponDistribution!=null)couponDistribution.notice(customerId,couponId);
         QicaiBusinessAudit.admin(jdbc,"GRANT_COUPON","customerCoupon",grantId,null);
         return first(jdbc.queryForList("SELECT id,customer_id AS customerId,coupon_id AS couponId,status,claimed_at AS claimedAt FROM qc_customer_coupon WHERE customer_id=? AND coupon_id=?",
                 customerId, couponId), "发券记录不存在");
@@ -1131,14 +1461,14 @@ public class QicaiService
     private Map<String, Object> adminProduct(long id)
     {
         return (Map<String,Object>)adminMedia(first(jdbc.queryForList(
-                "SELECT id,sku,name," + productNameSql(true) + " AS businessName," + productNameSql(false) + " AS consumerName,subtitle,category,unit,COALESCE((SELECT u.business_unit FROM qc_product_unit u WHERE u.product_id=qc_product.id),unit) AS businessUnit,COALESCE((SELECT u.consumer_unit FROM qc_product_unit u WHERE u.product_id=qc_product.id),unit) AS consumerUnit,stock,business_price AS businessPrice,consumer_price AS consumerPrice,status,version,created_at AS createdAt,updated_at AS updatedAt FROM qc_product WHERE id=? AND deleted=0",
+                adminProductSelect() + " WHERE id=? AND deleted=0",
                 id), "商品不存在"));
     }
 
     private Map<String, Object> coupon(long id)
     {
         return first(jdbc.queryForList(
-                "SELECT id,name,audience,threshold_amount AS thresholdAmount,discount_amount AS discountAmount,valid_from AS validFrom,valid_to AS validTo,status,version,created_at AS createdAt FROM qc_coupon WHERE id=? AND deleted=0",
+                "SELECT id,name,audience,threshold_amount AS thresholdAmount,discount_amount AS discountAmount,valid_from AS validFrom,valid_to AS validTo,status,version,COALESCE((SELECT r.enabled FROM qc_coupon_registration_rule r WHERE r.coupon_id=qc_coupon.id),0) AS registrationGrant,created_at AS createdAt FROM qc_coupon WHERE id=? AND deleted=0",
                 id), "优惠券不存在");
     }
 
@@ -1187,6 +1517,18 @@ public class QicaiService
         jdbc.update("INSERT INTO qc_product_unit(product_id,business_unit,consumer_unit) VALUES(?,?,?) ON DUPLICATE KEY UPDATE business_unit=COALESCE(VALUES(business_unit),business_unit),consumer_unit=COALESCE(VALUES(consumer_unit),consumer_unit)", id,business,consumer);
     }
 
+    private void saveMemberPrice(long id, Map<String,Object> body, BigDecimal retailPrice)
+    {
+        List<Map<String,Object>> rows = jdbc.queryForList("SELECT member_price AS price FROM qc_product_member_price WHERE product_id=? FOR UPDATE", id);
+        BigDecimal memberPrice = body.containsKey("memberPrice") ? decimal(body, "memberPrice", true)
+                : rows.isEmpty() ? retailPrice : money(rows.get(0).get("price"));
+        if (memberPrice.compareTo(retailPrice) > 0)
+            throw new QicaiApiException(HttpStatus.BAD_REQUEST, "会员价不能高于零售价，请同时核对两项价格");
+        // Older admin clients omit this field; preserve an explicitly configured price.
+        if (body.containsKey("memberPrice"))
+            jdbc.update("INSERT INTO qc_product_member_price(product_id,member_price) VALUES(?,?) ON DUPLICATE KEY UPDATE member_price=VALUES(member_price)", id, memberPrice);
+    }
+
     private ProductInput productInput(Map<String, Object> body)
     {
         ProductInput value = new ProductInput();
@@ -1202,6 +1544,13 @@ public class QicaiService
         }
         value.businessPrice = decimal(body, "businessPrice", true);
         value.consumerPrice = decimal(body, "consumerPrice", true);
+        if (body.get("sortOrder") != null)
+        {
+            int sortOrder = QicaiAuthService.number(body, "sortOrder", 9999);
+            if (sortOrder < 0 || sortOrder > 9999)
+                throw new QicaiApiException(HttpStatus.BAD_REQUEST, "展示排序必须为0至9999的整数");
+            value.sortOrder = sortOrder;
+        }
         value.status = QicaiAuthService.required(body, "status", 20).toUpperCase();
         validateEnum(value.status, PRODUCT_STATUS, "商品状态");
         return value;
@@ -1317,7 +1666,7 @@ public class QicaiService
 
     private String deliverySelect()
     {
-        return "SELECT d.id,d.task_no AS taskNo,d.order_id AS orderId,d.courier_id AS courierId,d.status,d.exception_from AS exceptionFrom,d.warehouse_name AS warehouseName,d.warehouse_address AS warehouseAddress,d.delivery_window AS deliveryWindow,d.distance_km AS distanceKm,d.pickup_proof_url AS pickupProofUrl,d.delivery_proof_url AS deliveryProofUrl,d.signed_name AS signedName,d.version,d.created_at AS createdAt,o.order_no AS orderNo,o.contact_name AS contactName,o.contact_phone AS contactPhone,o.delivery_address AS deliveryAddress,o.delivery_latitude AS deliveryLatitude,o.delivery_longitude AS deliveryLongitude,o.delivery_location_name AS deliveryLocationName,'GCJ-02' AS coordinateSystem,o.payable_amount AS payableAmount,c.name AS courierName,c.phone AS courierPhone,c.vehicle_no AS vehicleNo FROM qc_delivery_task d JOIN qc_order o ON o.id=d.order_id LEFT JOIN qc_courier c ON c.id=d.courier_id";
+        return "SELECT d.id,d.task_no AS taskNo,d.order_id AS orderId,d.courier_id AS courierId,d.status,d.exception_from AS exceptionFrom,d.warehouse_name AS warehouseName,d.warehouse_address AS warehouseAddress,d.delivery_window AS deliveryWindow,d.distance_km AS distanceKm,d.pickup_proof_url AS pickupProofUrl,d.delivery_proof_url AS deliveryProofUrl,d.signed_name AS signedName,(SELECT delivered_at FROM qc_delivery_retention WHERE delivery_id=d.id) AS deliveredAt,(SELECT purged_at FROM qc_delivery_retention WHERE delivery_id=d.id) AS proofsPurgedAt,d.version,d.created_at AS createdAt,o.order_no AS orderNo,(SELECT pc.code FROM qc_order_pickup_code pc WHERE pc.order_id=o.id) AS pickupCode,(o.status NOT IN ('CANCELLED','PENDING_PAYMENT') AND o.payment_status IN ('PAID','NOT_REQUIRED','NO_PAYMENT_REQUIRED')) AS pickupCodeValid,o.contact_name AS contactName,o.contact_phone AS contactPhone,o.delivery_address AS deliveryAddress,o.delivery_latitude AS deliveryLatitude,o.delivery_longitude AS deliveryLongitude,o.delivery_location_name AS deliveryLocationName,'GCJ-02' AS coordinateSystem,o.payable_amount AS payableAmount,c.name AS courierName,c.phone AS courierPhone,c.vehicle_no AS vehicleNo FROM qc_delivery_task d JOIN qc_order o ON o.id=d.order_id AND d.deleted=0 LEFT JOIN qc_courier c ON c.id=d.courier_id";
     }
 
     private void addDeliveryEvent(long taskId, String status, String note)
@@ -1338,6 +1687,10 @@ public class QicaiService
         if (value.length()>512) throw new QicaiApiException(HttpStatus.BAD_REQUEST,"配送事件备注过长");
         jdbc.update("INSERT INTO qc_delivery_event(delivery_id,status,note,actor_type,actor_id,actor_name) VALUES(?,?,?,?,?,?)",
                 taskId,status,value,actorType,actorId,actorName);
+        if ("DELIVERED".equals(status)) {
+            jdbc.update("INSERT IGNORE INTO qc_delivery_retention(delivery_id,delivered_at) VALUES(?,NOW())",taskId);
+            QicaiCommissionService.snapshot(jdbc, taskId);
+        }
         if(notices!=null) {
             Long orderId=jdbc.queryForObject("SELECT order_id FROM qc_delivery_task WHERE id=?",Long.class,taskId);
             notices.orderEvent(orderId,resumed?"RESUMED":status);
@@ -1350,7 +1703,7 @@ public class QicaiService
         String filter=" WHERE 1=1";List<Object> args=new ArrayList<Object>();
         if (objectType!=null && !objectType.trim().isEmpty())
         {
-            validateEnum(objectType,Arrays.asList("product","coupon","customer","courier","order","delivery","customerCoupon"),"审计对象");
+            validateEnum(objectType,Arrays.asList("product","coupon","customer","courier","order","delivery","customerCoupon","warehousePartner"),"审计对象");
             filter+=" AND object_type=?";args.add(objectType);
         }
         if (objectId!=null) {if(objectId.longValue()<1)throw new QicaiApiException(HttpStatus.BAD_REQUEST,"审计对象编号不正确");filter+=" AND object_id=?";args.add(objectId);}
@@ -1443,7 +1796,7 @@ public class QicaiService
         return value == null ? 0L : value.longValue();
     }
 
-    private void validateEnum(String value, List<String> allowed, String label)
+    private static void validateEnum(String value, List<String> allowed, String label)
     {
         if (!allowed.contains(value))
         {
@@ -1470,6 +1823,7 @@ public class QicaiService
         long stock;
         BigDecimal businessPrice;
         BigDecimal consumerPrice;
+        Integer sortOrder;
         String status;
     }
 

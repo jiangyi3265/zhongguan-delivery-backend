@@ -35,7 +35,7 @@ public final class QicaiInventory
     public static void requireRecoveryCapacity(JdbcTemplate jdbc, long productId, long available)
     {
         BigDecimal reserved = jdbc.queryForObject(
-                "SELECT COALESCE(SUM(i.quantity),0) FROM qc_order_item i JOIN qc_order o ON o.id=i.order_id WHERE i.product_id=? AND o.status IN ('PENDING_PAYMENT','PENDING_SHIPMENT')",
+                "SELECT COALESCE(SUM(i.quantity),0) FROM qc_order_item i JOIN qc_order o ON o.id=i.order_id WHERE i.product_id=? AND o.status IN ('PENDING_PAYMENT','PENDING_PICKUP','PENDING_GROUP','GROUP_FAILED','PENDING_SHIPMENT')",
                 BigDecimal.class, productId);
         if (reserved == null || reserved.signum() < 0
                 || reserved.add(BigDecimal.valueOf(available)).compareTo(BigDecimal.valueOf(MAX_STOCK)) > 0)

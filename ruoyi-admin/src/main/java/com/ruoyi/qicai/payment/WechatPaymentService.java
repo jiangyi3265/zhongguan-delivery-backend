@@ -12,6 +12,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 import com.ruoyi.qicai.QicaiApiException;
+import com.ruoyi.qicai.QicaiCommissionService;
 import com.ruoyi.qicai.QicaiAuthService;
 import com.ruoyi.qicai.QicaiAuthService.Principal;
 import com.wechat.pay.java.service.payments.model.Transaction;
@@ -20,6 +21,16 @@ import com.wechat.pay.java.service.payments.model.Transaction;
 public class WechatPaymentService
 {
     @org.springframework.beans.factory.annotation.Autowired private com.ruoyi.qicai.QicaiNoticeService notices;
+    private com.ruoyi.qicai.QicaiStoreSettings storeSettings;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setStoreSettings(com.ruoyi.qicai.QicaiStoreSettings value) { storeSettings=value; }
+    private void requirePurchasingLocked() {
+        if(storeSettings!=null && !storeSettings.lockPurchaseEnabled()) com.ruoyi.qicai.QicaiStoreSettings.purchaseClosed();
+    }
+    @org.springframework.beans.factory.annotation.Autowired private com.ruoyi.qicai.QicaiGroupBuy groups;
+    private com.ruoyi.qicai.QicaiPickupCode pickupCodes;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setPickupCodes(com.ruoyi.qicai.QicaiPickupCode value) { pickupCodes=value; }
     private final JdbcTemplate jdbc;
     private final WechatPayProperties config;
     private final WechatPaymentGateway gateway;
@@ -75,14 +86,19 @@ public class WechatPaymentService
 
     public Map<String, Object> prepay(Principal principal, long orderId)
     {
+        if(storeSettings!=null) storeSettings.requirePurchaseEnabled();
         enabled();
         if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
             throw new IllegalStateException("Prepayment requires independent sequential transaction boundaries");
         // Commit the attempt BEFORE calling the provider. Timeout is an unknown outcome,
         // not proof that no remote order exists; cancellation must still close this trade.
         tx.execute(state -> {
+            requirePurchasingLocked();
             lockActiveCustomer(principal);
             Map<String, Object> order = ownedOrder(principal, orderId, true);
+            if ("consumer".equals(order.get("audience")) && jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM qc_order_warehouse WHERE order_id=?", Long.class, orderId) != 1)
+                throw error(HttpStatus.CONFLICT, "请选择前置仓");
             requireWithinPaymentDeadline(orderId);
             if (!"UNPAID".equals(order.get("payment_status")) || !"PENDING_PAYMENT".equals(order.get("status")))
                 throw error(HttpStatus.CONFLICT, "订单当前不需要支付，请刷新订单");
@@ -99,8 +115,12 @@ public class WechatPaymentService
         // Commit the durable intent with this transaction's existing connection.
         // Do not borrow REQUIRES_NEW while holding a bounded connection pool.
         tx.execute(state -> {
+            requirePurchasingLocked();
             lockActiveCustomer(principal);
             Map<String, Object> order = ownedOrder(principal, orderId, true);
+            if ("consumer".equals(order.get("audience")) && jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM qc_order_warehouse WHERE order_id=?", Long.class, orderId) != 1)
+                throw error(HttpStatus.CONFLICT, "请选择前置仓");
             requireWithinPaymentDeadline(orderId);
             Map<String, Object> prepared = payment(orderId, false);
             if (!"PENDING_PAYMENT".equals(order.get("status")) || !"UNPAID".equals(order.get("payment_status"))
@@ -112,8 +132,12 @@ public class WechatPaymentService
         });
         final boolean[] sent = { false };
         try { return tx.execute(state -> {
+            requirePurchasingLocked();
             lockActiveCustomer(principal);
             Map<String,Object> order = ownedOrder(principal, orderId, true);
+            if ("consumer".equals(order.get("audience")) && jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM qc_order_warehouse WHERE order_id=?", Long.class, orderId) != 1)
+                throw error(HttpStatus.CONFLICT, "请选择前置仓");
             requireWithinPaymentDeadline(orderId);
             Map<String, Object> payment = payment(orderId, true);
             if (!"PENDING_PAYMENT".equals(order.get("status")) || !"UNPAID".equals(order.get("payment_status"))
@@ -122,7 +146,9 @@ public class WechatPaymentService
             assertConfiguration(payment);
             // Serialize prepay against close/callback via the order row; never create a
             // payable remote trade after local cancellation has restored stock/coupon.
-            String expiresAt = java.time.Instant.ofEpochSecond(jdbc.queryForObject("SELECT UNIX_TIMESTAMP(DATE_ADD(created_at,INTERVAL 30 MINUTE)) FROM qc_order WHERE id=?", Long.class, orderId))
+            long deadline=jdbc.queryForObject("SELECT UNIX_TIMESTAMP(DATE_ADD(created_at,INTERVAL 30 MINUTE)) FROM qc_order WHERE id=?", Long.class, orderId);
+            Long cutoff=groups==null?null:groups.deadline(orderId);
+            String expiresAt = java.time.Instant.ofEpochSecond(cutoff==null?deadline:Math.min(deadline,cutoff))
                     .atOffset(java.time.ZoneOffset.UTC).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
             sent[0] = true;
             return gateway.prepay(text(payment, "out_trade_no"), ((Number) payment.get("amount_fen")).intValue(), text(payment, "payer_open_id"), expiresAt);
@@ -221,17 +247,21 @@ public class WechatPaymentService
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT status,payment_status FROM qc_order WHERE id=? FOR UPDATE", id);
         if (rows.isEmpty() || "CANCELLED".equals(rows.get(0).get("status"))) return;
         String status = String.valueOf(rows.get(0).get("status"));
-        if (!("PENDING_PAYMENT".equals(status) || "PENDING_SHIPMENT".equals(status))
+        if (!("PENDING_PAYMENT".equals(status) || "PENDING_SHIPMENT".equals(status) || "PENDING_PICKUP".equals(status))
                 || !java.util.Arrays.asList("NOT_REQUIRED", "NO_PAYMENT_REQUIRED", "CLOSED").contains(text(rows.get(0), "payment_status")))
             throw error(HttpStatus.CONFLICT, "订单当前不能释放库存");
         com.ruoyi.qicai.QicaiInventory.restoreOrder(jdbc, id);
         jdbc.update("UPDATE qc_customer_coupon SET status='AVAILABLE',used_order_id=NULL,used_at=NULL WHERE used_order_id=? AND status='USED'", id);
         jdbc.update("UPDATE qc_order SET status='CANCELLED',version=version+1 WHERE id=?", id);
+        if(groups!=null)jdbc.update("UPDATE qc_group_order SET state='VOID' WHERE order_id=? AND state='RESERVED'",id);
         if(notices!=null)notices.orderEvent(id,"CANCELLED");
     }
 
     private void requireWithinPaymentDeadline(long orderId)
     {
+        Long cutoff=groups==null?null:groups.deadline(orderId);
+        if(cutoff!=null && cutoff<=jdbc.queryForObject("SELECT UNIX_TIMESTAMP()",Long.class))
+            throw error(HttpStatus.CONFLICT,"拼团已截止，正在核对付款结果");
         Boolean expired = jdbc.queryForObject("SELECT NOW()>=DATE_ADD(created_at,INTERVAL 30 MINUTE) FROM qc_order WHERE id=?", Boolean.class, orderId);
         if (Boolean.TRUE.equals(expired)) throw error(HttpStatus.CONFLICT, "订单已过30分钟支付期限，正在确认关闭，请重新下单");
     }
@@ -240,7 +270,7 @@ public class WechatPaymentService
     public String expireUnpaid(long orderId)
     {
         try { return tx.execute(state -> {
-            List<Map<String, Object>> rows = jdbc.queryForList("SELECT *,NOW()>=DATE_ADD(created_at,INTERVAL 30 MINUTE) AS expired FROM qc_order WHERE id=? AND deleted=0 FOR UPDATE", orderId);
+            List<Map<String, Object>> rows = jdbc.queryForList("SELECT o.*,(NOW()>=DATE_ADD(o.created_at,INTERVAL 30 MINUTE) OR EXISTS(SELECT 1 FROM qc_group_order m JOIN qc_group_campaign g ON g.id=m.campaign_id WHERE m.order_id=o.id AND g.cutoff<=UNIX_TIMESTAMP())) AS expired FROM qc_order o WHERE o.id=? AND o.deleted=0 FOR UPDATE", orderId);
             if (rows.isEmpty()) return "SKIPPED";
             Map<String, Object> order = rows.get(0);
             if (!"PENDING_PAYMENT".equals(order.get("status")) || !"UNPAID".equals(order.get("payment_status"))
@@ -316,9 +346,16 @@ public class WechatPaymentService
                 || !"PENDING_PAYMENT".equals(order.get("status"))) throw error(HttpStatus.CONFLICT, "订单支付状态冲突，需要核查");
         jdbc.update("UPDATE qc_payment SET status='PAID',transaction_id=?,paid_at=? WHERE order_id=? AND status='PENDING'",
                 transaction.getTransactionId(), success, payment.get("order_id"));
-        jdbc.update("UPDATE qc_order SET payment_status='PAID',status='PENDING_SHIPMENT',version=version+1 WHERE id=? AND payment_status='UNPAID'",
-                order.get("id"));
-        if(notices!=null)notices.orderEvent(((Number)order.get("id")).longValue(),"PAID");
+        long id=((Number)order.get("id")).longValue();
+        boolean onsite="IN_STOCK".equals(order.get("fulfillment_mode"));
+        boolean joined=!onsite && groups!=null && groups.paid(id,success.toInstant().getEpochSecond());
+        int updated=jdbc.update("UPDATE qc_order SET payment_status='PAID',status=?,version=version+1 WHERE id=? AND payment_status='UNPAID'",
+                onsite ? "COMPLETED" : joined ? "PENDING_GROUP" : "PENDING_SHIPMENT",id);
+        if (updated!=1) throw error(HttpStatus.CONFLICT,"订单付款状态已经变化");
+        // Only the verified payment transaction completes a counter sale. No delivery or pickup token.
+        if (onsite) QicaiCommissionService.snapshotStock(jdbc,id);
+        else if(!joined && pickupCodes!=null)pickupCodes.issue(id);
+        if(notices!=null)notices.orderEvent(id,onsite ? "STOCK_PAID" : joined ? "GROUP_PAID" : "PAID");
     }
 
     private void assertConfiguration(Map<String, Object> payment)

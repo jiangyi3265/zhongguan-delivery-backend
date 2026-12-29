@@ -21,4 +21,6 @@ public class QicaiSalesController {
     public AjaxResult mine(@RequestParam(required=false) String keyword,@RequestParam(defaultValue="1") int pageNum,@RequestParam(defaultValue="20") int pageSize){return AjaxResult.success(service.mine(keyword,pageNum,pageSize));}
     @PreAuthorize("@ss.hasRole('qicai_sales')") @PutMapping("/qicai/sales/customers/{id}/approve")
     public AjaxResult approve(@PathVariable long id,@RequestBody Map<String,Object> body){service.approve(id,body);return AjaxResult.success();}
+    @PreAuthorize("@ss.hasRole('qicai_sales')") @PutMapping("/qicai/sales/invite-code")
+    public AjaxResult updateOwnCode(@RequestBody Map<String,Object> body){service.updateOwnCode(body);return AjaxResult.success();}
 }

@@ -56,9 +56,16 @@ public class QicaiHealthService
             if ("qc_order.delivery_longitude".equals(name)) longitude="decimal".equals(row.get("dataType")) && Integer.valueOf(7).equals(((Number)row.get("numericScale")).intValue());
         }
         if (!exactStock || !longNote || !latitude || !longitude || !columns.containsAll(java.util.Arrays.asList(
+                "qc_group_switch.enabled","qc_group_campaign.cutoff","qc_group_round.paid_qty","qc_group_order.state",
+                "qc_product.sort_order","qc_product_member_price.member_price","qc_food_category.visible","qc_food_category_image.image_hash","qc_product_food_category.category_id","qc_pickup_address.address_key",
+                "qc_forward_warehouse.district","qc_warehouse_partner.enabled","qc_warehouse_partner.version","qc_warehouse_partner.password_hash",
+                "qc_product_commission.warehouse_rate","qc_product_commission.courier_rate","qc_product_commission.first_warehouse_rate","qc_product_commission.first_courier_rate",
+                "qc_item_commission.warehouse_rate","qc_item_commission.courier_rate",
+                "qc_coupon_registration_rule.enabled","qc_customer_registration.registered_at","qc_coupon_notice.read_at",
+                "qc_arrival_notice_config.template_id","qc_arrival_subscription.consented_at","qc_arrival_notice_job.status",
                 "qc_customer.auth_method","qc_customer.contact_phone","qc_customer.version","qc_courier.available","qc_session.expires_at",
-                "qc_upload.file_name","qc_delivery_attachment.file_name","qc_delivery_task.exception_from","qc_delivery_event.actor_type","qc_delivery_event.actor_id","qc_delivery_event.actor_name",
-                "qc_coupon.version","qc_customer_coupon.used_order_id","qc_order.payment_status","qc_order.idempotency_key","qc_order.delivery_location_name",
+                "qc_delivery_task.deleted","qc_delivery_task.active_order_id","qc_order_pickup_code.code","qc_delivery_retention.delivered_at","qc_delivery_retention.purged_at","qc_proof_purge_queue.file_name","qc_upload.file_name","qc_delivery_attachment.file_name","qc_delivery_task.exception_from","qc_delivery_event.actor_type","qc_delivery_event.actor_id","qc_delivery_event.actor_name",
+                "qc_coupon.version","qc_customer_coupon.used_order_id","qc_order.fulfillment_mode","qc_order.pickup_verified_at","qc_order.payment_status","qc_order.idempotency_key","qc_order.delivery_location_name",
                 "qc_payment.uncertain_attempts","qc_wechat_identity.open_id","qc_wechat_account.consumer_customer_id","qc_wechat_account.business_customer_id",
                 "qc_refund.out_refund_no","qc_refund_event.actor_id","qc_payment_maintenance.next_attempt_at",
                 "qc_business_audit.before_values","qc_business_audit.after_values","qc_business_audit.related_event_id","qc_schema_version.version",
@@ -72,6 +79,8 @@ public class QicaiHealthService
         Long extension=jdbc.queryForObject("SELECT COUNT(*) FROM qc_schema_version WHERE version='extensions-20261018'",Long.class);
         Long brand=jdbc.queryForObject("SELECT COUNT(*) FROM qc_schema_version WHERE version='brands-20261019'",Long.class);
         Long warehouse=jdbc.queryForObject("SELECT COUNT(*) FROM qc_schema_version WHERE version='forward-warehouse-20261101'",Long.class);
-        return Long.valueOf(2).equals(indexes) && Long.valueOf(2).equals(constraints) && Long.valueOf(1).equals(marker) && Long.valueOf(1).equals(extension) && Long.valueOf(1).equals(brand) && Long.valueOf(1).equals(warehouse);
+        Long pickup=jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='qc_order_pickup_code' AND index_name='uk_qc_order_pickup_code' AND column_name='code' AND seq_in_index=1 AND non_unique=0",Long.class);
+        Long dispatch=jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='qc_delivery_task' AND index_name='uk_qc_delivery_active_order' AND column_name='active_order_id' AND non_unique=0",Long.class);
+        return Long.valueOf(1).equals(dispatch) && Long.valueOf(1).equals(pickup) && Long.valueOf(2).equals(indexes) && Long.valueOf(2).equals(constraints) && Long.valueOf(1).equals(marker) && Long.valueOf(1).equals(extension) && Long.valueOf(1).equals(brand) && Long.valueOf(1).equals(warehouse);
     }
 }

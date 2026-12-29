@@ -28,6 +28,8 @@ public class QicaiAuthService
     private static final SecureRandom RANDOM = new SecureRandom();
 
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private QicaiCouponDistribution couponDistribution;
     private final JdbcTemplate jdbc;
     private final BCryptPasswordEncoder passwordEncoder;
     private final QicaiSmsVerifier smsVerifier;
@@ -126,6 +128,7 @@ public class QicaiAuthService
                 audience, phone, passwordEncoder.encode(password), companyName, contactName, taxId, address, status);
         Long id = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
         if(sales!=null)sales.bindRegistration(id.longValue(),audience,body);
+        if(couponDistribution!=null)couponDistribution.registered(id.longValue());
         return customerProfile(id.longValue());
     }
 
@@ -264,6 +267,7 @@ public class QicaiAuthService
         {
             throw new QicaiApiException(HttpStatus.CONFLICT, "资料已在其他位置更新，请刷新后重试");
         }
+        if(couponDistribution!=null)couponDistribution.registered(customerId);
         return customerProfile(customerId);
     }
 
@@ -355,9 +359,9 @@ public class QicaiAuthService
     public String requireUploadedImage(Principal principal, Map<String, Object> body, String key)
     {
         String value = required(body, key, 500);
-        Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM qc_upload WHERE file_name=? AND principal_type=? AND principal_id=?",
-                Integer.class, value, principal.getType(), principal.getId());
-        if (count == null || count == 0) throw new QicaiApiException(HttpStatus.BAD_REQUEST, "请使用当前账号实际上传的图片凭证");
+        List<String> uploads = jdbc.queryForList("SELECT file_name FROM qc_upload WHERE file_name=? AND principal_type=? AND principal_id=? AND created_at>DATE_SUB(NOW(),INTERVAL 30 DAY) LOCK IN SHARE MODE",
+                String.class, value, principal.getType(), principal.getId());
+        if (uploads.isEmpty()) throw new QicaiApiException(HttpStatus.BAD_REQUEST, "请使用当前账号实际上传的图片凭证");
         return value;
     }
 
@@ -404,14 +408,14 @@ public class QicaiAuthService
         }
     }
 
-    private void checkLoginAttempts(String key)
+    void checkLoginAttempts(String key)
     {
         String count = loginAttempts.opsForValue().get(key);
         if (count != null && Integer.parseInt(count) >= 5)
             throw new QicaiApiException(HttpStatus.TOO_MANY_REQUESTS, "密码错误次数过多，请10分钟后重试");
     }
 
-    private void failedLogin(String key)
+    void failedLogin(String key)
     {
         org.springframework.data.redis.core.script.DefaultRedisScript<Long> script = new org.springframework.data.redis.core.script.DefaultRedisScript<Long>(
                 "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],600) end; return n", Long.class);

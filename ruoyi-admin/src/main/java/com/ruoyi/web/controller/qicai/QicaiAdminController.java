@@ -1,6 +1,8 @@
 package com.ruoyi.web.controller.qicai;
 
+import java.time.LocalDate;
 import java.util.Map;
+import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -28,10 +30,36 @@ public class QicaiAdminController
         this.refunds = refunds;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.ruoyi.qicai.QicaiOrderExport orderExport;
+
+    @GetMapping("/orders/export")
+    public org.springframework.http.ResponseEntity<byte[]> exportOrders(@RequestParam long forwardWarehouseId,
+            @RequestParam(required=false) String keyword,@RequestParam(required=false) String status) {
+        byte[] content=orderExport.export(keyword,status,forwardWarehouseId);
+        return org.springframework.http.ResponseEntity.ok()
+            .header("Content-Disposition","attachment; filename=warehouse-orders.xlsx")
+            .header("Cache-Control","private, no-store")
+            .contentType(org.springframework.http.MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
+            .body(content);
+    }
+
+    @DeleteMapping("/deliveries/{id}")
+    public AjaxResult deleteDelivery(@PathVariable long id,@RequestParam int version) {
+        service.deleteDelivery(id,version);return AjaxResult.success();
+    }
+
+    @DeleteMapping("/orders/{id}")
+    public AjaxResult deleteOrder(@PathVariable long id,@RequestParam int version) {
+        service.deleteOrder(id,version);return AjaxResult.success();
+    }
+
     @GetMapping("/dashboard")
-    public AjaxResult dashboard()
+    public AjaxResult dashboard(
+            @RequestParam(required=false) @DateTimeFormat(iso=DateTimeFormat.ISO.DATE) LocalDate start,
+            @RequestParam(required=false) @DateTimeFormat(iso=DateTimeFormat.ISO.DATE) LocalDate end)
     {
-        return AjaxResult.success(service.dashboard());
+        return AjaxResult.success(service.dashboard(start, end));
     }
 
     @GetMapping("/audit")
@@ -55,12 +83,19 @@ public class QicaiAdminController
         return AjaxResult.success(service.reviewCustomer(id, body));
     }
 
+    @GetMapping("/product-groups")
+    public AjaxResult productGroups(@RequestParam(required = false) String keyword,
+            @RequestParam(required = false) String status)
+    {
+        return AjaxResult.success(service.adminProductGroups(keyword, status));
+    }
+
     @GetMapping("/products")
     public AjaxResult products(@RequestParam(required = false) String keyword,
             @RequestParam(required = false) String status, @RequestParam(defaultValue = "1") int pageNum,
-            @RequestParam(defaultValue = "20") int pageSize)
+            @RequestParam(defaultValue = "20") int pageSize, @RequestParam(required = false) Long foodCategoryId)
     {
-        return AjaxResult.success(service.adminProducts(keyword, status, pageNum, pageSize));
+        return AjaxResult.success(service.adminProducts(keyword, status, pageNum, pageSize, foodCategoryId));
     }
 
     @PostMapping("/products")
@@ -169,6 +204,9 @@ public class QicaiAdminController
     {
         return AjaxResult.success(service.assignDelivery(body));
     }
+
+    @GetMapping("/pickup-addresses")
+    public AjaxResult pickupAddresses() { return AjaxResult.success(service.pickupAddresses()); }
 
     @GetMapping("/coupons")
     public AjaxResult coupons(@RequestParam(required = false) String status,

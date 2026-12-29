@@ -94,8 +94,8 @@ token:
   header: Authorization
   # 令牌密钥
   secret: ${QICAI_TOKEN_SECRET}
-  # 令牌有效期（默认30分钟）
-  expireTime: 30
+  # 管理端会话滑动有效期（分钟），后台页面打开期间定期续期
+  expireTime: 1440
 
 # MyBatis配置
 mybatis:

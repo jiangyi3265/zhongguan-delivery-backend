@@ -18,6 +18,8 @@ import com.ruoyi.qicai.payment.WechatPayProperties;
 public class QicaiWechatAuthService
 {
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private QicaiCouponDistribution couponDistribution;
     private final JdbcTemplate jdbc;
     private final QicaiAuthService auth;
     private final QicaiWechatCodeService codes;
@@ -106,6 +108,7 @@ public class QicaiWechatAuthService
             jdbc.update("INSERT INTO qc_wechat_identity(customer_id,app_id,open_id) VALUES(?,?,?)", id, config.getAppId(), openId);
         else if (!openId.equals(identities.get(0)))
             throw error(HttpStatus.CONFLICT, "当前账号微信身份不一致，请联系运营");
+        if(registration!=null && couponDistribution!=null)couponDistribution.registered(id);
         return auth.loginResult("customer", id, audience, auth.customerProfile(id));
     }
 

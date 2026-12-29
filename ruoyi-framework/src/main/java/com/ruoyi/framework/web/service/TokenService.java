@@ -50,7 +50,7 @@ public class TokenService
     @Value("${token.secret}")
     private String secret;
 
-    // 令牌有效期（默认30分钟）
+    // 管理端会话有效期（分钟）
     @Value("${token.expireTime}")
     private int expireTime;
 
@@ -170,16 +170,16 @@ public class TokenService
     }
 
     /**
-     * 验证令牌有效期，相差不足20分钟，自动刷新缓存
+     * 每次请求校验登录，长会话每十分钟至多写入一次续期，兼容原有短时配置
      * 
      * @param loginUser 登录信息
      * @return 令牌
      */
     public void verifyToken(LoginUser loginUser)
     {
-        long expireTime = loginUser.getExpireTime();
-        long currentTime = System.currentTimeMillis();
-        if (expireTime - currentTime <= MILLIS_MINUTE_TWENTY)
+        long remaining = loginUser.getExpireTime() - System.currentTimeMillis();
+        long renewWindow = Math.max(MILLIS_MINUTE_TWENTY, (expireTime - 10L) * MILLIS_MINUTE);
+        if (remaining <= renewWindow)
         {
             refreshToken(loginUser);
         }
